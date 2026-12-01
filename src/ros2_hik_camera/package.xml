@@ -2,10 +2,10 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>hik_camera</name>
-  <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <version>0.1.0</version>
+  <description>海康（Hikrobot）MV 相机驱动节点：相机 ISP/OpenCV 去马赛克、硬件 ROI、直出 JPEG，供 yq_dart_aim 飞镖视觉使用</description>
   <maintainer email="1258124282@qq.com">nolem</maintainer>
-  <license>TODO: License declaration</license>
+  <license>Apache-2.0</license>
 
   <!-- buildtool_depend: dependencies of the build process -->
   <buildtool_depend>ament_cmake</buildtool_depend>
@@ -13,15 +13,21 @@
   <!-- depend: build, export, and execution dependency -->
   <depend>rclcpp</depend>
   <depend>rclcpp_components</depend>
+  <depend>rcl_interfaces</depend>
   <depend>sensor_msgs</depend>
   <depend>image_transport</depend>
-  <depend>image_transport_plugins</depend>
   <depend>camera_info_manager</depend>
+  <depend>cv_bridge</depend>
+  <depend>opencv</depend>
 
   <exec_depend>camera_calibration</exec_depend>
+  <!-- 运行期可选：Foxglove 要看 image_transport 的 compressed/theora 插件时才需要 -->
+  <exec_depend>image_transport_plugins</exec_depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
+  <test_depend>ament_clang_format</test_depend>
+
   <export>
     <build_type>ament_cmake</build_type>
   </export>

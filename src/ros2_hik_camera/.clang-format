@@ -1,18 +1,24 @@
----
+# hik_camera 的 C++ 格式规则（clang-format ≥ 14）
+# V-45：Google 风格 + 4 空格缩进（与 yq_dart_aim 一致），ColumnLimit 100。
+# hik_camera_node.cpp 已按本规则重排；以后用
+#   clang-format -i --style=file src/hik_camera_node.cpp
+# 保持一致。colcon test 的格式检查需 -DDART_ENABLE_FORMAT_TEST=ON 才会开启。
 Language: Cpp
 BasedOnStyle: Google
-
-AccessModifierOffset: -2
-AlignAfterOpenBracket: AlwaysBreak
+IndentWidth: 4
+ContinuationIndentWidth: 4
+AccessModifierOffset: -4
+ColumnLimit: 100
+AlignAfterOpenBracket: Align
 BraceWrapping:
   AfterClass: true
   AfterFunction: true
-  AfterNamespace: true
+  AfterNamespace: false
   AfterStruct: true
 BreakBeforeBraces: Custom
-ColumnLimit: 100
-ConstructorInitializerIndentWidth: 0
-ContinuationIndentWidth: 2
+ConstructorInitializerIndentWidth: 4
 DerivePointerAlignment: false
-PointerAlignment: Middle
+PointerAlignment: Left
 ReflowComments: false
+SortIncludes: true
+IncludeBlocks: Preserve
