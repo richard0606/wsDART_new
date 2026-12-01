@@ -1,0 +1,7 @@
+# x86（NUC / 开发机）差异项：叠加在 params.yaml 之上（start.launch.py 自动选择）
+# 只写与 params.yaml 不同的键
+dart_aim_node:
+  ros__parameters:
+    debug_max_fps: 60      # 桌面端资源充足，调试图按主回调上限放开
+    ort_threads: 4         # x86 ORT 多线程推理
+    infer_backend: auto    # auto -> 编译期默认可用后端，否则 OpenVINO -> ORT -> DNN 回退

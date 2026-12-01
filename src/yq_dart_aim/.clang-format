@@ -1,0 +1,14 @@
+# yq_dart_aim 的 C++ 格式规则（clang-format ≥ 14）
+# 与 ros2_hik_camera 同为 Google 风格，但本包源码（后端/检测/串口/调参）一直是 4 空格缩进，
+# 所以这里显式 IndentWidth: 4。dart_aim_node.cpp 存量是 2 空格，等"只做格式"的单独提交统一。
+Language: Cpp
+BasedOnStyle: Google
+IndentWidth: 4
+ContinuationIndentWidth: 4
+AccessModifierOffset: -4
+ColumnLimit: 110
+DerivePointerAlignment: false
+PointerAlignment: Left
+ReflowComments: false
+SortIncludes: true
+IncludeBlocks: Preserve

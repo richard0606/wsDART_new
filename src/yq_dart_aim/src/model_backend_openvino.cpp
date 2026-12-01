@@ -72,7 +72,7 @@ std::string shapeToString(const ov::Shape& s) {
 namespace impl {
 namespace ov_impl {
 
-bool ovLoad(const std::string& model_path, int raw_channels) {
+bool ovLoad(const std::string& model_path, int raw_channels, int /*intraop_threads*/) {
     g_channels = raw_channels;
     try {
         if (!g_core) {

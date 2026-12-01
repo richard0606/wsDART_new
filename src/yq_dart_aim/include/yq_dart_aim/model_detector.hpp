@@ -24,11 +24,12 @@ namespace yq_dart_aim {
 struct ModelParams {
     std::string model_path;          // CPU/ORT/DNN: 切好的 .onnx；BPU: 量化 .bin
     InferBackend backend = InferBackend::kCpu;  // 运行期推理后端
-    float conf_threshold = 0.25f;    // 置信度阈值
-    float nms_threshold = 0.7f;      // 同类框 IoU 的 NMS 阈值（与模型内置 NMS 的 0.7 对齐）
+    float conf_threshold = 0.25f;    // 置信度阈值（可在运行期用 setDecodeParams 改，无需重载）
+    float nms_threshold = 0.7f;      // 同类框 IoU 的 NMS 阈值（同上）
     int input_width = 768;           // 模型输入宽（576x768 型号）
     int input_height = 576;          // 模型输入高
     int max_result_age_ms = 0;       // 结果有效期(ms)，0 = 不限制
+    int intraop_threads = 1;         // 后端内部线程数（仅 CPU/ORT 使用）
 };
 
 // Letterbox 几何参数：把模型输入域坐标反解回 frame 坐标
@@ -94,6 +95,14 @@ public:
     // 结果有效期（ms），0 = 不限制。超过有效期时 getResults() 返回空结果
     void setMaxResultAgeMs(int ms);
 
+    // 运行期改解码阈值：只影响 decode()，不触发模型重载
+    void setDecodeParams(float conf_threshold, float nms_threshold);
+    float confThreshold() const { return conf_threshold_.load(); }
+    float nmsThreshold() const { return nms_threshold_.load(); }
+
+    // 当前连续推理失败次数（给 STATUS 看；成功一次即归零）
+    uint32_t inferFailStreak() const { return infer_fail_count_.load(); }
+
     // 下位机目标号 -> 模型类别 id（-1 = 不瞄准）
     static int classIdForTarget(int enemy) { return model_classes::classIdForTarget(enemy); }
 
@@ -110,6 +119,8 @@ public:
 
 private:
     void inferenceLoop();
+    // 推理连续失败且结果已过期时清掉旧结果（返回 true 表示这次清了）
+    bool dropStaleResultsIfUnhealthy();
 
     ModelParams params_;
 
@@ -127,6 +138,8 @@ private:
     std::atomic<int64_t> last_result_ms_{0};
     std::atomic<int> max_result_age_ms_{0};
     std::atomic<uint32_t> infer_fail_count_{0};
+    std::atomic<float> conf_threshold_{0.25f};
+    std::atomic<float> nms_threshold_{0.7f};
 };
 
 }  // namespace yq_dart_aim

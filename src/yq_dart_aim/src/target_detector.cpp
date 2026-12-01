@@ -57,6 +57,12 @@ cv::Point2f TargetDetector::selectTarget(const std::vector<TargetInfo>& targets,
                                           int current_target) {
     cv::Point2f target(-1, -1);
 
+    // 下位机没指定目标（0）或发了非法值：一律不下发。
+    // 以前 target=0 会落到 idx=0 误打最左侧目标，与协议"0=无目标"矛盾。
+    if (current_target != 1 && current_target != 2) {
+        return target;
+    }
+
     if (targets.size() >= 2) {
         // 多目标：按 x 坐标排序
         // target=1(前哨站) -> 最左，target=2(基地) -> 最右

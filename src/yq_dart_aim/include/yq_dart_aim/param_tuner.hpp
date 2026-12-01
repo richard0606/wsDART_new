@@ -3,6 +3,7 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -35,7 +36,8 @@ struct ParamValue {
 //   LIST              -> {"ok":true,"groups":[...],"params":[{...}]}
 //   GET <name>        -> {"ok":true,"name":..,"value":..,"type":..}
 //   SET <name> <val>  -> {"ok":true,...} 或 {"ok":false,"error":".."}
-//   SAVE              -> 把当前值写回 params.yaml / camera_params.yaml
+//                        （异步落地的参数由节点在回调里补答应答，见 Setter::deferred）
+//   SAVE              -> 把当前值写回 $DART_CONFIG_DIR/params_runtime.yaml（见 yaml_writer）
 //   PRESETS           -> 可用预设列表
 //   LOAD <name>       -> 加载预设
 //   STATUS            -> 瞄准误差/目标/模式等运行状态
@@ -46,9 +48,14 @@ class ParamTuner {
 public:
     // 读一个参数；name 不存在返回 false
     using Getter = std::function<bool(const std::string& name, ParamValue* out)>;
-    // 写一个参数；返回 false 时 error 填原因
+    // 写一个参数；返回 false 时 error 填原因。
+    //
+    // deferred：节点把 SET 交给 ROS 的异步 set_parameters 后，结果要等回调回来才知道，
+    // 此时置 *deferred=true 并返回 true —— cmdSet 对这种情况返回空串（不发应答），
+    // 由节点在回调里用 pushReply 补发。这样应答里的值一定是"校验后真正生效的值"，
+    // 也避免了在执行器线程里同步等待参数服务造成死锁（V-04 的根因）。
     using Setter = std::function<bool(const std::string& name, const ParamValue& value,
-                                      std::string* error)>;
+                                      std::string* error, bool* deferred)>;
     // 运行状态（给 STATUS 用）
     using StatusProvider = std::function<std::map<std::string, std::string>()>;
     // 落盘：把当前所有参数写回 yaml
@@ -67,6 +74,10 @@ public:
     bool start(const std::string& port, int baud,
                Getter getter, Setter setter, StatusProvider status,
                Saver saver, PresetLister list_presets, PresetLoader load_preset);
+
+    // 只注入回调、不开线程（start 内部也用它）。给单测直接喂 handleLine 用。
+    void setHandlers(Getter getter, Setter setter, StatusProvider status, Saver saver,
+                     PresetLister list_presets, PresetLoader load_preset);
 
     void stop();
 
@@ -89,8 +100,12 @@ public:
     // 从 I/O 线程取一条待执行命令（队列空返回 false）。只能由执行器线程调用。
     bool popPendingCmd(std::string* line);
 
-    // 执行器线程处理完命令后把应答交回 I/O 线程去发送
+    // 执行器线程处理完命令后把应答交回 I/O 线程去发送。
+    // 空串会被忽略：节点对"结果要等异步回调"的 SET 先返回空，回调里再 push 真正的应答
     void pushReply(std::string reply);
+
+    // 取走目前积压的全部应答（I/O 线程发送前调用；单测也用它取回应答）
+    std::vector<std::string> takeReplies();
 
     // 供测试：直接喂一行命令，返回应答（不经过串口）
     std::string handleLine(const std::string& line);
@@ -103,6 +118,8 @@ private:
     void feed(const char* data, size_t n);
     // 把待发送的应答写回串口/TCP（由 I/O 线程调用）
     void flushReplies();
+    // 真正的命令分发（handleLine 已剥掉行尾的 " #id"）
+    std::string handleCommand(const std::string& line, const long long* id);
     std::string cmdHelp() const;
     std::string cmdList() const;
     std::string cmdGet(const std::string& name) const;
@@ -118,10 +135,13 @@ private:
     int fd_ = -1;
     int tcp_listen_ = -1;   // TCP 监听 fd
     std::string rx_buf_;    // 行缓冲（跨多次读）
+    std::string tx_buf_;    // 发送缓冲（非阻塞写没写完的尾巴留到下一次 flushReplies）
 
     // I/O 线程 <-> 执行器线程之间传递命令与应答
     std::vector<std::string> pending_cmds_;
     std::vector<std::string> replies_;
+    // 异步 SET 的请求 id：参数名 -> id，节点 pushReply 时按 "name" 补回（受 queue_mutex_ 保护）
+    std::map<std::string, long long> pending_ids_;
     std::mutex queue_mutex_;
 
     std::atomic<bool> running_{false};
@@ -138,5 +158,8 @@ private:
 
 // 串口波特率 -> 常量（B115200 等）。找不到返回 0。
 int baudToConstant(int baud);
+
+// JSON 字符串转义（节点拼应答 JSON 时复用，别再各写一份）
+std::string jsonEscape(const std::string& s);
 
 }  // namespace yq_dart_aim

@@ -22,8 +22,6 @@
 namespace yq_dart_aim {
 
 // ================================================================ ParamValue
-namespace {
-
 std::string jsonEscape(const std::string& s) {
     std::string out;
     for (char c : s) {
@@ -45,6 +43,14 @@ std::string jsonEscape(const std::string& s) {
     }
     return out;
 }
+
+// 在 JSON 应答的第一个 '{' 后面插入 "id":N,。PC 端用 id 把应答和请求对上
+static std::string withId(const std::string& json, long long id) {
+    if (json.empty() || json[0] != '{') return json;
+    return "{\"id\":" + std::to_string(id) + "," + json.substr(1);
+}
+
+namespace {
 
 const char* typeName(ParamValue::Type t) {
     switch (t) {
@@ -172,17 +178,23 @@ bool ParamTuner::start(const std::string& port, int baud, Getter getter, Setter 
     } else {
         device_ = port;
     }
+    setHandlers(std::move(getter), std::move(setter), std::move(status), std::move(saver),
+                std::move(list_presets), std::move(load_preset));
+
+    running_.store(true);
+    quit_.store(false);
+    thread_ = std::thread([this]() { loop(); });
+    return true;
+}
+
+void ParamTuner::setHandlers(Getter getter, Setter setter, StatusProvider status, Saver saver,
+                             PresetLister list_presets, PresetLoader load_preset) {
     getter_ = std::move(getter);
     setter_ = std::move(setter);
     status_ = std::move(status);
     saver_ = std::move(saver);
     list_presets_ = std::move(list_presets);
     load_preset_ = std::move(load_preset);
-
-    running_.store(true);
-    quit_.store(false);
-    thread_ = std::thread([this]() { loop(); });
-    return true;
 }
 
 void ParamTuner::stop() {
@@ -253,6 +265,7 @@ void ParamTuner::closePort() {
         tcp_listen_ = -1;
     }
     rx_buf_.clear();
+    tx_buf_.clear();
 }
 
 void ParamTuner::feed(const char* data, size_t n) {
@@ -273,7 +286,7 @@ void ParamTuner::feed(const char* data, size_t n) {
 bool ParamTuner::popPendingCmd(std::string* line) {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     if (pending_cmds_.empty()) return false;
-    *line = pending_cmds_.front();
+    *line = std::move(pending_cmds_.front());
     pending_cmds_.erase(pending_cmds_.begin());
     return true;
 }
@@ -281,33 +294,62 @@ bool ParamTuner::popPendingCmd(std::string* line) {
 void ParamTuner::pushReply(std::string reply) {
     if (reply.empty()) return;
     std::lock_guard<std::mutex> lock(queue_mutex_);
+    // 异步 SET 的应答：把记下的请求 id 补进 JSON（按 "name":"<参数名>" 匹配）
+    if (!pending_ids_.empty()) {
+        static const char kKey[] = "\"name\":\"";
+        const size_t p = reply.find(kKey);
+        if (p != std::string::npos) {
+            const size_t s = p + sizeof(kKey) - 1;
+            const size_t e = reply.find('"', s);
+            if (e != std::string::npos) {
+                const auto it = pending_ids_.find(reply.substr(s, e - s));
+                if (it != pending_ids_.end()) {
+                    reply = withId(reply, it->second);
+                    pending_ids_.erase(it);
+                }
+            }
+        }
+    }
     replies_.push_back(std::move(reply));
 }
 
-// 把待发送的应答写回串口/TCP。必须在 I/O 线程调用（它直接操作 fd_）。
-void ParamTuner::flushReplies() {
+std::vector<std::string> ParamTuner::takeReplies() {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
     std::vector<std::string> out;
+    out.swap(replies_);
+    return out;
+}
+
+// 把待发送的应答写回串口/TCP。必须在 I/O 线程调用（它直接操作 fd_）。
+// 非阻塞写：写不完的尾巴留在 tx_buf_ 里下一轮继续，不会把半截 JSON 丢掉后
+// 再接着发下一条（那会让 PC 端收到一条拼坏的应答）。
+void ParamTuner::flushReplies() {
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        if (replies_.empty()) return;
-        out.swap(replies_);
-    }
-    if (fd_ < 0) return;
-    for (const auto& payload : out) {
-        std::string buf = payload;
-        buf.push_back('\n');
-        size_t written = 0;
-        while (written < buf.size()) {
-            const ssize_t w = ::write(fd_, buf.data() + written, buf.size() - written);
-            if (w <= 0) {
-                // 非阻塞 socket/串口：EAGAIN 说明对端没跟上，这帧应答只能丢，
-                // 总不能为了发一条状态把整个 I/O 循环卡死
-                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                break;
+        if (!replies_.empty()) {
+            for (auto& r : replies_) {
+                tx_buf_.append(r);
+                tx_buf_.push_back('\n');
             }
-            written += static_cast<size_t>(w);
+            replies_.clear();
         }
     }
+    if (fd_ < 0 || tx_buf_.empty()) return;
+    size_t written = 0;
+    while (written < tx_buf_.size()) {
+        const ssize_t w = ::write(fd_, tx_buf_.data() + written, tx_buf_.size() - written);
+        if (w <= 0) {
+            // 非阻塞 socket/串口：EAGAIN 说明对端没跟上，剩下的下一轮再写；
+            // 其它错误（对端已断开）放弃这一段，避免越积越多
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            written = tx_buf_.size();
+            break;
+        }
+        written += static_cast<size_t>(w);
+    }
+    if (written > 0) tx_buf_.erase(0, written);
+    // 对端长期不读时的兜底，别让发送缓冲无限涨
+    if (tx_buf_.size() > 256 * 1024) tx_buf_.clear();
 }
 
 void ParamTuner::loop() {
@@ -368,7 +410,34 @@ void ParamTuner::loop() {
 }
 
 // ================================================================ 命令处理
-std::string ParamTuner::handleLine(const std::string& line) {
+std::string ParamTuner::handleLine(const std::string& raw_line) {
+    // 可选的请求 id：行尾 " #123"（空格 + # + 纯数字）。带上它的请求，应答里会回显 "id":123。
+    // SET 走异步（ROS 参数回调）时应答会晚于后续命令，PC 端没有 id 就会把应答配错。
+    bool has_id = false;
+    long long id = 0;
+    std::string line = raw_line;
+    auto trimCopy = [](const std::string& s) {
+        const size_t b = s.find_first_not_of(" \t\r");
+        if (b == std::string::npos) return std::string();
+        const size_t e = s.find_last_not_of(" \t\r");
+        return s.substr(b, e - b + 1);
+    };
+    const size_t hash = line.rfind(" #");
+    if (hash != std::string::npos) {
+        const std::string tail = trimCopy(line.substr(hash + 2));
+        if (!tail.empty() && tail.size() < 12 && tail.find_first_not_of("0123456789") == std::string::npos) {
+            has_id = true;
+            id = std::stoll(tail);
+            line = trimCopy(line.substr(0, hash));
+        }
+    }
+    const long long* id_ptr = has_id ? &id : nullptr;
+    const std::string reply = handleCommand(line, id_ptr);
+    if (reply.empty() || !id_ptr) return reply;
+    return withId(reply, *id_ptr);
+}
+
+std::string ParamTuner::handleCommand(const std::string& line, const long long* id) {
     std::istringstream ss(line);
     std::string cmd;
     ss >> cmd;
@@ -398,7 +467,13 @@ std::string ParamTuner::handleLine(const std::string& line) {
         size_t e = rest.find_last_not_of(" \t");
         rest = (b == std::string::npos) ? "" : rest.substr(b, e - b + 1);
         if (rest.empty()) return "{\"ok\":false,\"error\":\"用法: SET <参数名> <值>\"}";
-        return cmdSet(name, rest);
+        const std::string reply = cmdSet(name, rest);
+        if (reply.empty() && id) {
+            // 异步 SET：记下 id，节点稍后 pushReply 时补进去
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            pending_ids_[name] = *id;
+        }
+        return reply;
     }
     if (cmd == "STATUS") return cmdStatus();
     if (cmd == "PRESETS") return cmdPresets();
@@ -424,8 +499,8 @@ std::string ParamTuner::cmdHelp() const {
         "\"PING  连通性检查\","
         "\"LIST  列出全部可调参数\","
         "\"GET <名>  读取参数\","
-        "\"SET <名> <值>  修改参数(立即生效)\","
-        "\"SAVE  把当前值写入 params.yaml(重启保留)\","
+        "\"SET <名> <值>  修改参数(立即生效,自动校验范围)\","
+        "\"SAVE  把当前值写入 params_runtime.yaml(重启保留)\","
         "\"PRESETS  可用预设列表\","
         "\"LOAD <预设名>  加载预设\","
         "\"STATUS  运行状态(瞄准误差/目标/模式)\","
@@ -436,6 +511,8 @@ std::string ParamTuner::cmdList() const {
     std::string out = "{\"ok\":true,\"params\":[";
     bool first = true;
     for (const auto& p : paramRegistry()) {
+        // 路径/话题/端口这类 non-tunable 参数不进菜单：改了要重启、改错还可能把节点搞挂
+        if (!p.tunable) continue;
         ParamValue v;
         if (getter_ && !getter_(p.name, &v)) continue;
         if (!first) out += ",";
@@ -446,8 +523,8 @@ std::string ParamTuner::cmdList() const {
         out += "\"group_label\":\"" + jsonEscape(paramGroupLabel(p.group)) + "\",";
         out += "\"desc\":\"" + jsonEscape(p.desc) + "\",";
         out += "\"type\":\"" + std::string(typeName(metaTypeToValueType(p.type))) + "\",";
-        out += "\"min\":" + std::to_string(static_cast<long long>(p.min)) + ",";
-        out += "\"max\":" + std::to_string(static_cast<long long>(p.max)) + ",";
+        out += "\"min\":" + std::string(p.type == ParamType::kInt ? std::to_string(static_cast<long long>(p.min)) : std::to_string(p.min)) + ",";
+        out += "\"max\":" + std::string(p.type == ParamType::kInt ? std::to_string(static_cast<long long>(p.max)) : std::to_string(p.max)) + ",";
         out += "\"node\":\"" + std::string(p.owner == ParamOwner::kDartAim ? "dart_aim" : "hik_camera") + "\",";
         out += "\"value\":" + v.toJson() + "}";
     }
@@ -469,9 +546,14 @@ std::string ParamTuner::cmdGet(const std::string& name) const {
     return out;
 }
 
+// 返回空串表示"应答由节点在异步回调里补发"（见 Setter::deferred 说明）
 std::string ParamTuner::cmdSet(const std::string& name, const std::string& value) {
     const ParamMeta* meta = findParam(name);
     if (!meta) return "{\"ok\":false,\"error\":\"没有这个参数: " + jsonEscape(name) + "\"}";
+    if (!meta->tunable) {
+        return "{\"ok\":false,\"error\":\"该参数不支持运行期修改（改配置文件后重启）: " +
+               jsonEscape(name) + "\"}";
+    }
 
     bool ok = false;
     const ParamValue v = ParamValue::fromString(value, metaTypeToValueType(meta->type), &ok);
@@ -481,16 +563,21 @@ std::string ParamTuner::cmdSet(const std::string& name, const std::string& value
     }
     if (meta->type == ParamType::kInt || meta->type == ParamType::kDouble) {
         const double num = (meta->type == ParamType::kInt) ? static_cast<double>(v.i) : v.d;
-        if (num < meta->min || num > meta->max) {
+        if (!paramInRange(*meta, num)) {
             char buf[128];
-            snprintf(buf, sizeof(buf), "超出范围: 允许 %.0f ~ %.0f，当前 %g",
-                     meta->min, meta->max, num);
+            snprintf(buf, sizeof(buf), "超出范围: 允许 %g ~ %g，当前 %g", meta->min, meta->max,
+                     num);
             return "{\"ok\":false,\"error\":\"" + jsonEscape(buf) + "\"}";
         }
     }
     std::string err;
-    if (!setter_ || !setter_(name, v, &err)) {
+    bool deferred = false;
+    if (!setter_ || !setter_(name, v, &err, &deferred)) {
         return "{\"ok\":false,\"error\":\"" + jsonEscape(err.empty() ? "设置失败" : err) + "\"}";
+    }
+    if (deferred) {
+        // 节点会在 ROS 参数回调里 pushReply；这里不再发任何东西，避免一次 SET 收到两条应答
+        return "";
     }
     // 回读确认（有些参数需要重载/校验后才真正生效）
     ParamValue now;
@@ -530,7 +617,10 @@ std::string ParamTuner::cmdLoad(const std::string& name) {
     if (!load_preset_ || !load_preset_(name, &err)) {
         return "{\"ok\":false,\"error\":\"" + jsonEscape(err.empty() ? "预设不存在" : err) + "\"}";
     }
-    return "{\"ok\":true,\"preset\":\"" + jsonEscape(name) + "\"}";
+    // err 在成功时带"已应用 N 项，跳过 M 项(原因)"的摘要，一并回给 PC 端
+    std::string out = "{\"ok\":true,\"preset\":\"" + jsonEscape(name) + "\"";
+    if (!err.empty()) out += ",\"detail\":\"" + jsonEscape(err) + "\"";
+    return out + "}";
 }
 
 }  // namespace yq_dart_aim

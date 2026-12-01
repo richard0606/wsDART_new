@@ -1,38 +1,59 @@
+// dart_aim_node：飞镖视觉瞄准主节点
+//
+// 数据流：相机 JPEG/raw → 裁剪 → HSV 或 模型检测 → 目标选择 → 像素误差 → 串口下发
+//                                                              └→ /dart_debug 调试图（异步线程编码）
+//
+// 线程模型（重要）：main() 用单线程执行器 rclcpp::spin(node)。
+//   - 图像回调、参数回调、调参命令、相机参数同步全都在**同一个执行器线程**里跑，
+//     所以 image_params_ / offset_lookup_ 这些状态不需要加锁。
+//   - 任何地方都不能在执行器线程里同步等待服务响应（future.wait_for），
+//     否则响应永远没有机会被同一个线程取回 —— 这就是以前相机参数 GET/SET 必超时的根因（V-01）。
+//   - 推理（ModelDetector）、串口收发（SerialManager）、调参 I/O（ParamTuner）、
+//     调试图编码（debug_thread_）各自有独立线程，与执行器线程之间只通过锁/原子量交换数据。
+//
+// 配置分层（V-02）：
+//   <包 share>/config/params.yaml            打包默认值（只读，随 colcon build 更新）
+//   <包 share>/config/profiles/<platform>.yaml   按平台的差异项（launch 里选）
+//   $DART_CONFIG_DIR/params_runtime.yaml      运行时覆盖层，调参 SAVE 的唯一写入目标
+//   $DART_CONFIG_DIR/camera_params_runtime.yaml 相机参数覆盖层（hik_camera.launch.py 叠加）
+//   预设目录：$DART_CONFIG_DIR/presets（用户）+ <包 share>/presets（内置）
+
 #include <rclcpp/rclcpp.hpp>
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
 #include <cv_bridge/cv_bridge.h>
-#include <image_transport/image_transport.hpp>
 #include <std_msgs/msg/float32_multi_array.hpp>
-#include <geometry_msgs/msg/point.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/header.hpp>
+#include <geometry_msgs/msg/point.hpp>
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
+#include <rcl_interfaces/msg/parameter_value.hpp>
+#include <rcl_interfaces/msg/parameter.hpp>
+#include <rcl_interfaces/srv/get_parameters.hpp>
+#include <rcl_interfaces/srv/set_parameters.hpp>
 
 #include <opencv2/opencv.hpp>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <future>
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
-#include <atomic>
-#include <mutex>
-
-using namespace std::chrono_literals;  // 300ms 这类字面量
-
-#include <rcl_interfaces/srv/get_parameters.hpp>
-#include <rcl_interfaces/srv/set_parameters.hpp>
-#include <rcl_interfaces/msg/parameter_value.hpp>
-#include <rcl_interfaces/msg/parameter.hpp>
+#include <utility>
+#include <vector>
 
 #include "yq_dart_aim/param_registry.hpp"
 #include "yq_dart_aim/param_tuner.hpp"
 #include "yq_dart_aim/yaml_writer.hpp"
-
 #include "yq_dart_aim/common/types.hpp"
 #include "yq_dart_aim/common/constants.hpp"
 #include "yq_dart_aim/image_processor.hpp"
@@ -42,51 +63,144 @@ using namespace std::chrono_literals;  // 300ms 这类字面量
 #include "yq_dart_aim/coordinate_calculator.hpp"
 #include "yq_dart_aim/serial_manager.hpp"
 
-using std::placeholders::_1;
+namespace {
+
+using yq_dart_aim::ParamMeta;
+using yq_dart_aim::ParamType;
+using yq_dart_aim::ParamValue;
+using yq_dart_aim::YamlValue;
+
+yq_dart_aim::ParamValue::Type valueTypeOf(ParamType t) {
+    switch (t) {
+        case ParamType::kInt: return ParamValue::Type::kInt;
+        case ParamType::kDouble: return ParamValue::Type::kDouble;
+        case ParamType::kBool: return ParamValue::Type::kBool;
+        case ParamType::kString: return ParamValue::Type::kString;
+    }
+    return ParamValue::Type::kDouble;
+}
+
+// 注册表的 def 文本 -> rclcpp::Parameter（yaml 没给值时用它兜底）
+rclcpp::Parameter parameterFromText(const std::string& name, ParamType type, const std::string& text) {
+    bool ok = false;
+    const ParamValue v = ParamValue::fromString(text, valueTypeOf(type), &ok);
+    switch (type) {
+        case ParamType::kInt:
+            return rclcpp::Parameter(name, ok ? static_cast<int64_t>(v.i) : static_cast<int64_t>(0));
+        case ParamType::kDouble:
+            return rclcpp::Parameter(name, ok ? v.d : 0.0);
+        case ParamType::kBool:
+            return rclcpp::Parameter(name, ok && v.b);
+        case ParamType::kString:
+        default:
+            return rclcpp::Parameter(name, text);
+    }
+}
+
+rclcpp::Parameter parameterFromValue(const std::string& name, const ParamValue& v) {
+    switch (v.type) {
+        case ParamValue::Type::kInt:
+            return rclcpp::Parameter(name, static_cast<int64_t>(v.i));
+        case ParamValue::Type::kDouble:
+            return rclcpp::Parameter(name, v.d);
+        case ParamValue::Type::kBool:
+            return rclcpp::Parameter(name, v.b);
+        case ParamValue::Type::kString:
+        default:
+            return rclcpp::Parameter(name, v.s);
+    }
+}
+
+rcl_interfaces::msg::ParameterValue parameterValueFrom(const ParamValue& v) {
+    rcl_interfaces::msg::ParameterValue pv;
+    switch (v.type) {
+        case ParamValue::Type::kInt:
+            pv.type = rclcpp::ParameterType::PARAMETER_INTEGER;
+            pv.integer_value = static_cast<int64_t>(v.i);
+            break;
+        case ParamValue::Type::kDouble:
+            pv.type = rclcpp::ParameterType::PARAMETER_DOUBLE;
+            pv.double_value = v.d;
+            break;
+        case ParamValue::Type::kBool:
+            pv.type = rclcpp::ParameterType::PARAMETER_BOOL;
+            pv.bool_value = v.b;
+            break;
+        case ParamValue::Type::kString:
+        default:
+            pv.type = rclcpp::ParameterType::PARAMETER_STRING;
+            pv.string_value = v.s;
+            break;
+    }
+    return pv;
+}
+
+YamlValue yamlFromValue(ParamType type, const ParamValue& v) {
+    switch (type) {
+        case ParamType::kInt: return YamlValue::makeInt(v.i);
+        case ParamType::kDouble: return YamlValue::makeDouble(v.d);
+        case ParamType::kBool: return YamlValue::makeBool(v.b);
+        case ParamType::kString:
+        default: return YamlValue::makeString(v.s);
+    }
+}
+
+std::string trimStr(const std::string& s) {
+    const size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    const size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+// 参数值读取：参数可能被 yaml 整数字面量声明成 INTEGER（注册表要求 double）或反过来，
+// 直接 as_double()/as_int() 遇到类型不符会抛 ParameterTypeException 把回调炸掉，这里统一容错
+int64_t paramAsInt(const rclcpp::Parameter& p) {
+    if (p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) return paramAsInt(p);
+    return static_cast<int64_t>(std::llround(paramAsDouble(p)));
+}
+double paramAsDouble(const rclcpp::Parameter& p) {
+    if (p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) return paramAsDouble(p);
+    return static_cast<double>(paramAsInt(p));
+}
+
+constexpr const char* kNodeSection = "dart_aim_node";
+
+}  // namespace
 
 class DartAimNode : public rclcpp::Node {
 public:
-  explicit DartAimNode(const rclcpp::NodeOptions & options) : Node("dart_aim_node", options) {
-    // ==================== 参数声明 ====================
+  explicit DartAimNode(const rclcpp::NodeOptions& options) : Node("dart_aim_node", options) {
+    // ==================== 参数声明（注册表驱动，V-37/V-38）====================
     declareParameters();
 
     // ==================== ROS 接口 ====================
     debug_pub_ = this->create_publisher<geometry_msgs::msg::Point>("/dart_debug", 10);
     // 只发布压缩图像，不发布未压缩的 sensor_msgs::Image
-    compressed_image_pub_ = this->create_publisher<sensor_msgs::msg::CompressedImage>("/dart_debug/image_compressed", 10);
-    compressed_mask_pub_ = this->create_publisher<sensor_msgs::msg::CompressedImage>("/dart_debug/mask_compressed", 10);
+    compressed_image_pub_ = this->create_publisher<sensor_msgs::msg::CompressedImage>(
+        "/dart_debug/image_compressed", 10);
+    compressed_mask_pub_ = this->create_publisher<sensor_msgs::msg::CompressedImage>(
+        "/dart_debug/mask_compressed", 10);
+    model_debug_compressed_pub_ = this->create_publisher<sensor_msgs::msg::CompressedImage>(
+        "/model_debug/image_compressed", 10);
     serial_pub_ = this->create_publisher<std_msgs::msg::Float32MultiArray>("/serial", 10);
     serial_debug_pub_ = this->create_publisher<std_msgs::msg::String>("/serial_debug", 10);
+    // 心跳：进程活着且执行器没卡死时每 HEARTBEAT_MS 发一帧，看门狗用它判断"活着但卡死"
+    heartbeat_pub_ = this->create_publisher<std_msgs::msg::Header>("/dart_aim/heartbeat", 10);
+    heartbeat_timer_ = this->create_wall_timer(std::chrono::milliseconds(yq_dart_aim::HEARTBEAT_MS),
+                                               [this]() { publishHeartbeat(); });
 
-    // 模型检测可视化话题（同样只发压缩图）
-    model_debug_compressed_pub_ = this->create_publisher<sensor_msgs::msg::CompressedImage>("/model_debug/image_compressed", 10);
+    if (getBool("enable_record")) setupRecordTopics();
 
-    // 转发压缩图像用于 bag 录制（仅在录制功能开启时才创建/发布话题）
-    enable_record_ = this->get_parameter("enable_record").as_bool();
-    if (enable_record_) {
-      setupRecordTopics();
-    }
-
-    // 图像订阅
-    std::string topic = this->get_parameter("image_topic").as_string();
-    createImageSubscription(topic);
+    createImageSubscription(getString("image_topic"), getString("image_topic_compressed"));
 
     // 参数变更回调
     param_cb_handle_ = this->add_on_set_parameters_callback(
-      std::bind(&DartAimNode::onParamChange, this, std::placeholders::_1)
-    );
+        std::bind(&DartAimNode::onParamChange, this, std::placeholders::_1));
+
+    // ==================== 参数缓存 ====================
+    updateCachedParams();
 
     // ==================== 串口初始化 ====================
-    updateCachedParams();
-    serial_manager_.initialize(
-      this->get_parameter("usart_port").as_string(),
-      this->get_parameter("bound_rate").as_int()
-    );
-    // 调参口也要从下位机的自动重连扫描里排除：
-    // 否则 MCU 没插上时，scanAvailableACMPorts() 会把 USB-TTL(/dev/ttyACM1)
-    // 当成下位机口打开，然后 send() 往里写二进制视觉协议 ——
-    // 调参通道按行读 ASCII，会被二进制包打乱（node 里已有防呆，这里补上第二道）。
-    serial_manager_.setExcludedPort(this->get_parameter("tune_port").as_string());
     serial_manager_.setLogCallback([this](yq_dart_aim::LogLevel level, const std::string& message) {
       switch (level) {
         case yq_dart_aim::LogLevel::DEBUG:
@@ -103,45 +217,73 @@ public:
           break;
       }
     });
-    serial_manager_.setEnabled(use_serial_);
-    if (use_serial_) {
-      serial_manager_.startMonitoring();
-    }
+    serial_manager_.setRxTimeoutMs(getInt("serial_rx_timeout_ms"));
+    serial_manager_.initialize(getString("usart_port"), static_cast<int>(getInt("bound_rate")));
+    // 调参口也要从下位机的自动重连扫描里排除：
+    // 否则 MCU 没插上时，scanAvailableACMPorts() 会把 USB-TTL(/dev/ttyACM1)
+    // 当成下位机口打开，然后 send() 往里写二进制视觉协议 ——
+    // 调参通道按行读 ASCII，会被二进制包打乱。
+    serial_manager_.setExcludedPort(tunePortDevice());
+    use_serial_.store(getBool("use_serial"));
+    serial_manager_.setEnabled(use_serial_.load());
+    if (use_serial_.load()) serial_manager_.startMonitoring();
 
     // ==================== 模型检测器初始化 ====================
     // use_model_ 表示"用户是否要求模型模式"，加载失败不会把它改回 false，
     // 否则改好模型路径后不会再自动重试；实际是否在跑模型看 model_detector_.isReady()
-    use_model_ = this->get_parameter("use_model").as_bool();
-    if (use_model_) {
-      // 加载失败会明确报错并退回 HSV（不再静默降级）
-      tryEnableModel();
+    use_model_.store(getBool("use_model"));
+    if (use_model_.load()) {
+      tryEnableModel();  // 加载失败会明确报错并退回 HSV（不再静默降级）
     } else {
       RCLCPP_INFO(this->get_logger(), "模型模式未启用（use_model=false），使用 HSV");
     }
 
-    RCLCPP_INFO(this->get_logger(), "DartAimNode started (p_err=%f, mode=%s)",
-                calc_params_.p_err, currentModeName());
+    // ==================== 启动自检：未知参数 / 类型不一致告警 ====================
+    auditDeclaredParameters();
+    logEffectiveParameters();
+
+    RCLCPP_INFO(this->get_logger(),
+                "DartAimNode started (p_err=%.2f, mode=%s, config_dir=%s, runtime_yaml=%s)",
+                calc_params_.p_err, currentModeName(), configDir().c_str(),
+                runtimeYamlPath().c_str());
 
     // 启动调试发布线程
     debug_thread_ = std::thread(&DartAimNode::debugPublishLoop, this);
 
-    // 串口调参服务（独立于下位机通信的第二个串口，给非技术人员用）
+    // 串口调参服务（独立于下位机通信的第二个通道，给非技术人员用）
     startParamTuner();
+  }
+
+  ~DartAimNode() override {
+    // 显式按序停（V-33）：先把会回调进本节点的定时器全部撤掉，再停线程，
+    // 最后才停串口/模型，避免线程在对象析构途中还碰已销毁的成员
+    tuner_timer_.reset();
+    cam_sync_timer_.reset();
+    heartbeat_timer_.reset();
+    model_reload_timer_.reset();
+    tuner_.stop();
+
+    stop_debug_.store(true);
+    new_debug_frame_.store(true);  // 唤醒线程
+    if (debug_thread_.joinable()) debug_thread_.join();
+
+    model_detector_.unloadModel();
+    serial_manager_.stopMonitoring();
   }
 
   // ==================== 串口调参 ====================
   void startParamTuner() {
-    const std::string port = this->get_parameter("tune_port").as_string();
-    const int baud = static_cast<int>(this->get_parameter("tune_baud").as_int());
+    const std::string port = getString("tune_port");
+    const int baud = static_cast<int>(getInt("tune_baud"));
     if (port.empty()) {
-      RCLCPP_INFO(this->get_logger(), "串口调参未启用（tune_port 为空）");
+      RCLCPP_INFO(this->get_logger(), "调参通道未启用（tune_port 为空）");
       return;
     }
     // 防呆：调参通道绝不能和下位机 MCU 用同一个串口。
     // 万一配错（两个设备路径写法不同但指向同一个设备），宁可不开调参，
     // 也不能往 MCU 视觉协议链路上发 ASCII/JSON。
-    const std::string mcu_port = this->get_parameter("usart_port").as_string();
-    if (!mcu_port.empty() && sameDevice(port, mcu_port)) {
+    const std::string mcu_port = getString("usart_port");
+    if (!mcu_port.empty() && yq_dart_aim::sameDevicePath(tunePortDevice(), mcu_port)) {
       RCLCPP_ERROR(this->get_logger(),
                    "tune_port(%s) 和下位机 usart_port(%s) 是同一个设备，"
                    "为避免污染 MCU 视觉协议，调参服务未启动。请给调参换个口"
@@ -149,19 +291,20 @@ public:
                    port.c_str(), mcu_port.c_str());
       return;
     }
-    // 相机参数在 hik_camera 节点上，调它们要走 ROS 服务代理
+    // 相机参数在 hik_camera 节点上：1Hz 异步拉取进缓存（见 camSyncTick），
+    // SET 走异步服务调用 + 回调补答应答（见 remoteSet）。全程不在执行器线程里等任何东西。
     cam_get_client_ = this->create_client<rcl_interfaces::srv::GetParameters>(
         "/hik_camera/get_parameters");
     cam_set_client_ = this->create_client<rcl_interfaces::srv::SetParameters>(
         "/hik_camera/set_parameters");
+    cam_sync_timer_ = this->create_wall_timer(std::chrono::milliseconds(1000),
+                                              [this]() { camSyncTick(); });
 
     const bool started = tuner_.start(
         port, baud,
-        [this](const std::string& name, yq_dart_aim::ParamValue* out) {
-          return tunerGet(name, out);
-        },
-        [this](const std::string& name, const yq_dart_aim::ParamValue& v, std::string* err) {
-          return tunerSet(name, v, err);
+        [this](const std::string& name, ParamValue* out) { return tunerGet(name, out); },
+        [this](const std::string& name, const ParamValue& v, std::string* err, bool* deferred) {
+          return tunerSet(name, v, err, deferred);
         },
         [this]() { return tunerStatus(); },
         [this](std::string* err) { return tunerSave(err); },
@@ -169,7 +312,7 @@ public:
         [this](const std::string& name, std::string* err) { return loadPreset(name, err); });
 
     if (started) {
-      RCLCPP_INFO(this->get_logger(), "串口调参服务已启动: %s @ %d baud（PC 端用 tools/tune.py）",
+      RCLCPP_INFO(this->get_logger(), "调参服务已启动: %s @ %d baud（PC 端用 tools/tune.py）",
                   port.c_str(), baud);
       // 命令必须在执行器线程里跑：tunerGet/tunerSet 会碰 rclcpp 的参数接口，
       // 而串口 I/O 在 ParamTuner 自己的线程上。若在那边直接执行，
@@ -177,45 +320,50 @@ public:
       tuner_timer_ = this->create_wall_timer(std::chrono::milliseconds(10),
                                              [this]() { drainTunerQueue(); });
     } else {
-      RCLCPP_WARN(this->get_logger(), "串口调参启动失败: %s", port.c_str());
+      RCLCPP_WARN(this->get_logger(), "调参服务启动失败: %s", port.c_str());
     }
   }
 
   // 从 I/O 线程取出待执行的调参命令，在执行器线程里处理，再把应答交回去
   void drainTunerQueue() {
     if (!tuner_timer_) return;
+    // 相机参数 SET 的应答要等异步回调；协议是一问一答，这期间不弹下一条命令
+    if (remote_pending_.load()) return;
     std::string line;
     // 每轮最多处理若干条，避免连续灌命令时把这一轮定时器占满、饿死图像回调
     for (int i = 0; i < 8 && tuner_.popPendingCmd(&line); ++i) {
-      tuner_.pushReply(tuner_.handleLine(line));
+      const std::string reply = tuner_.handleLine(line);
+      // 空串 = 应答由节点在异步回调里补发（相机参数 SET），这里不再发任何东西
+      if (!reply.empty()) tuner_.pushReply(reply);
+      if (remote_pending_.load()) break;
     }
   }
 
-  // ---- 参数读写（tuner 的回调）----
-  bool tunerGet(const std::string& name, yq_dart_aim::ParamValue* out) {
-    const yq_dart_aim::ParamMeta* meta = yq_dart_aim::findParam(name);
+  // ---- 参数读取（tuner 的 Getter；零阻塞）----
+  bool tunerGet(const std::string& name, ParamValue* out) {
+    const ParamMeta* meta = yq_dart_aim::findParam(name);
     if (meta == nullptr) return false;
 
     if (meta->owner == yq_dart_aim::ParamOwner::kHikCamera) {
-      return remoteGet(name, meta->type, out);
+      return camCacheGet(name, meta->type, out);
     }
     if (!this->has_parameter(name)) return false;
     const rclcpp::Parameter p = this->get_parameter(name);
     switch (p.get_type()) {
       case rclcpp::ParameterType::PARAMETER_INTEGER:
-        out->type = yq_dart_aim::ParamValue::Type::kInt;
-        out->i = p.as_int();
+        out->type = ParamValue::Type::kInt;
+        out->i = paramAsInt(p);
         return true;
       case rclcpp::ParameterType::PARAMETER_DOUBLE:
-        out->type = yq_dart_aim::ParamValue::Type::kDouble;
-        out->d = p.as_double();
+        out->type = ParamValue::Type::kDouble;
+        out->d = paramAsDouble(p);
         return true;
       case rclcpp::ParameterType::PARAMETER_BOOL:
-        out->type = yq_dart_aim::ParamValue::Type::kBool;
+        out->type = ParamValue::Type::kBool;
         out->b = p.as_bool();
         return true;
       case rclcpp::ParameterType::PARAMETER_STRING:
-        out->type = yq_dart_aim::ParamValue::Type::kString;
+        out->type = ParamValue::Type::kString;
         out->s = p.as_string();
         return true;
       default:
@@ -223,35 +371,35 @@ public:
     }
   }
 
-  bool tunerSet(const std::string& name, const yq_dart_aim::ParamValue& v, std::string* err) {
-    const yq_dart_aim::ParamMeta* meta = yq_dart_aim::findParam(name);
+  // ---- 参数写入（tuner 的 Setter）----
+  bool tunerSet(const std::string& name, const ParamValue& v, std::string* err, bool* deferred) {
+    *deferred = false;
+    const ParamMeta* meta = yq_dart_aim::findParam(name);
     if (meta == nullptr) {
       *err = "没有这个参数";
       return false;
     }
     if (meta->owner == yq_dart_aim::ParamOwner::kHikCamera) {
-      return remoteSet(name, v, meta->type, err);
+      return remoteSet(name, v, meta->type, err, deferred);
     }
     if (!this->has_parameter(name)) {
       *err = "参数未声明";
       return false;
     }
-    rclcpp::Parameter p;
-    switch (v.type) {
-      case yq_dart_aim::ParamValue::Type::kInt:
-        p = rclcpp::Parameter(name, static_cast<int64_t>(v.i));
-        break;
-      case yq_dart_aim::ParamValue::Type::kDouble:
-        p = rclcpp::Parameter(name, v.d);
-        break;
-      case yq_dart_aim::ParamValue::Type::kBool:
-        p = rclcpp::Parameter(name, v.b);
-        break;
-      default:
-        p = rclcpp::Parameter(name, v.s);
-        break;
+    // set_parameter 同步触发 onParamChange（同一个执行器线程，无需加锁），
+    // 校验失败时 successful=false、reason 带原因。
+    // 参数若被 yaml 整数字面量声明成 INTEGER（如 max_area: 130），rclcpp 会拒绝 DOUBLE 类型的
+    // 新值（类型不匹配）；这里把值的类型对齐到已声明的类型，让调参仍可用
+    ParamValue coerced = v;
+    const auto declared = this->get_parameter(name).get_type();
+    if (declared == rclcpp::ParameterType::PARAMETER_INTEGER && coerced.type == ParamValue::Type::kDouble) {
+      coerced.type = ParamValue::Type::kInt;
+      coerced.i = static_cast<long long>(std::llround(coerced.d));
+    } else if (declared == rclcpp::ParameterType::PARAMETER_DOUBLE && coerced.type == ParamValue::Type::kInt) {
+      coerced.type = ParamValue::Type::kDouble;
+      coerced.d = static_cast<double>(coerced.i);
     }
-    const auto result = this->set_parameter(p);
+    const auto result = this->set_parameter(parameterFromValue(name, coerced));
     if (!result.successful) {
       *err = result.reason.empty() ? "节点拒绝了该值" : result.reason;
       return false;
@@ -259,87 +407,143 @@ public:
     return true;
   }
 
-  // ---- 跨节点：hik_camera 参数 ----
-  // 相机节点名固定为 hik_camera（下面的 client 创建时就绑定了），
-  // 所以不再传 node 参数进来 —— 留着反而会让人以为能传别的节点。
-  bool remoteGet(const std::string& name, yq_dart_aim::ParamType type,
-                 yq_dart_aim::ParamValue* out) {
-    if (!cam_get_client_ || !cam_get_client_->wait_for_service(300ms)) return false;
-    auto req = std::make_shared<rcl_interfaces::srv::GetParameters::Request>();
-    req->names.push_back(name);
-    auto fut = cam_get_client_->async_send_request(req);
-    if (fut.wait_for(500ms) != std::future_status::ready) return false;
-    auto resp = fut.get();
-    if (!resp || resp->values.empty()) return false;
-    const auto& pv = resp->values[0];
-    switch (type) {
-      case yq_dart_aim::ParamType::kInt:
-        if (pv.type != rclcpp::ParameterType::PARAMETER_INTEGER) return false;
-        out->type = yq_dart_aim::ParamValue::Type::kInt;
-        out->i = pv.integer_value;
-        return true;
-      case yq_dart_aim::ParamType::kDouble:
-        if (pv.type != rclcpp::ParameterType::PARAMETER_DOUBLE) return false;
-        out->type = yq_dart_aim::ParamValue::Type::kDouble;
-        out->d = pv.double_value;
-        return true;
-      case yq_dart_aim::ParamType::kBool:
-        if (pv.type != rclcpp::ParameterType::PARAMETER_BOOL) return false;
-        out->type = yq_dart_aim::ParamValue::Type::kBool;
-        out->b = pv.bool_value;
-        return true;
-      default:
-        if (pv.type != rclcpp::ParameterType::PARAMETER_STRING) return false;
-        out->type = yq_dart_aim::ParamValue::Type::kString;
-        out->s = pv.string_value;
-        return true;
+  // ---- 跨节点：hik_camera 参数（全异步 + 缓存，V-01）----
+  //
+  // 以前在执行器线程里 wait_for(500ms) 等服务响应：响应必须由同一个执行器线程从 DDS 取回，
+  // 而它正被 wait_for 占着 → 必然超时，LIST 还要卡 1 秒。现在：
+  //   GET  → 读 cam_cache_（1Hz 异步刷新），未命中返回 false，零阻塞
+  //   SET  → async_send_request 后置 remote_pending_，回调里补答应答
+
+  // 1Hz：拉一次相机参数进缓存；顺便给卡死的 SET 兜底超时
+  void camSyncTick() {
+    const auto now = std::chrono::steady_clock::now();
+    if (remote_pending_.load()) {
+      const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              now - remote_sent_at_).count();
+      if (waited > 1500) {
+        remote_pending_.store(false);
+        tuner_.pushReply("{\"ok\":false,\"name\":\"" + yq_dart_aim::jsonEscape(remote_pending_name_) +
+                         "\",\"error\":\"相机节点(/hik_camera)响应超时\"}");
+        remote_pending_name_.clear();
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                             "相机参数 SET 超时（%.1fs），已放弃等待", waited / 1000.0);
+      }
+      return;  // 有在途请求时不发新的
     }
+    if (!cam_get_client_ || !cam_get_client_->service_is_ready()) {
+      if (!cam_cache_.empty()) {
+        cam_cache_.clear();
+        RCLCPP_DEBUG(this->get_logger(), "相机参数服务不可达，缓存已清空");
+      }
+      return;
+    }
+    auto req = std::make_shared<rcl_interfaces::srv::GetParameters::Request>();
+    for (const auto& meta : yq_dart_aim::paramRegistry()) {
+      if (meta.owner == yq_dart_aim::ParamOwner::kHikCamera) req->names.push_back(meta.name);
+    }
+    if (req->names.empty()) return;
+    cam_get_client_->async_send_request(
+        req, [this, names = req->names](rclcpp::Client<
+                                           rcl_interfaces::srv::GetParameters>::SharedFuture fut) {
+          auto resp = fut.get();
+          if (!resp) return;
+          for (size_t i = 0; i < resp->values.size() && i < names.size(); ++i) {
+            ParamValue v;
+            switch (resp->values[i].type) {
+              case rclcpp::ParameterType::PARAMETER_INTEGER:
+                v.type = ParamValue::Type::kInt;
+                v.i = resp->values[i].integer_value;
+                break;
+              case rclcpp::ParameterType::PARAMETER_DOUBLE:
+                v.type = ParamValue::Type::kDouble;
+                v.d = resp->values[i].double_value;
+                break;
+              case rclcpp::ParameterType::PARAMETER_BOOL:
+                v.type = ParamValue::Type::kBool;
+                v.b = resp->values[i].bool_value;
+                break;
+              case rclcpp::ParameterType::PARAMETER_STRING:
+                v.type = ParamValue::Type::kString;
+                v.s = resp->values[i].string_value;
+                break;
+              default:
+                continue;
+            }
+            cam_cache_[names[i]] = v;
+          }
+          // 相机参数第一次拉到时补打一遍（启动日志里 logEffectiveParameters 时相机还没同步）
+          if (!cam_cache_.empty() && !cam_cache_logged_) {
+            cam_cache_logged_ = true;
+            RCLCPP_INFO(this->get_logger(), "---- 相机参数(hik_camera) ----");
+            for (const auto& meta : yq_dart_aim::paramRegistry()) {
+              if (meta.owner != yq_dart_aim::ParamOwner::kHikCamera) continue;
+              const auto it = cam_cache_.find(meta.name);
+              if (it != cam_cache_.end()) {
+                RCLCPP_INFO(this->get_logger(), "  %s = %s  (%s)", meta.name,
+                            it->second.toJson().c_str(), meta.label);
+              }
+            }
+          }
+        });
   }
 
-  bool remoteSet(const std::string& name, const yq_dart_aim::ParamValue& v,
-                 yq_dart_aim::ParamType type, std::string* err) {
-    if (!cam_set_client_ || !cam_set_client_->wait_for_service(300ms)) {
+  bool camCacheGet(const std::string& name, ParamType type, ParamValue* out) const {
+    const auto it = cam_cache_.find(name);
+    if (it == cam_cache_.end()) return false;  // 相机不可达：LIST/GET 里不出现，不卡任何人
+    *out = it->second;
+    // 以注册表类型为准（相机节点把 double 声明成 int 时做个归一）
+    if (type == ParamType::kDouble && out->type == ParamValue::Type::kInt) {
+      out->type = ParamValue::Type::kDouble;
+      out->d = static_cast<double>(out->i);
+    }
+    return true;
+  }
+
+  bool remoteSet(const std::string& name, const ParamValue& v, ParamType /*type*/, std::string* err,
+                 bool* deferred) {
+    if (!cam_set_client_ || !cam_set_client_->service_is_ready()) {
       *err = "相机节点(/hik_camera)不可达";
       return false;
     }
-    auto req = std::make_shared<rcl_interfaces::srv::SetParameters::Request>();
-    rcl_interfaces::msg::ParameterValue pv;
-    switch (type) {
-      case yq_dart_aim::ParamType::kInt:
-        pv.type = rclcpp::ParameterType::PARAMETER_INTEGER;
-        pv.integer_value = static_cast<int64_t>(v.i);
-        break;
-      case yq_dart_aim::ParamType::kDouble:
-        pv.type = rclcpp::ParameterType::PARAMETER_DOUBLE;
-        pv.double_value = v.d;
-        break;
-      case yq_dart_aim::ParamType::kBool:
-        pv.type = rclcpp::ParameterType::PARAMETER_BOOL;
-        pv.bool_value = v.b;
-        break;
-      default:
-        pv.type = rclcpp::ParameterType::PARAMETER_STRING;
-        pv.string_value = v.s;
-        break;
+    if (remote_pending_.load()) {
+      *err = "上一条相机参数尚未返回，请稍后再试";
+      return false;
     }
+    auto req = std::make_shared<rcl_interfaces::srv::SetParameters::Request>();
     rcl_interfaces::msg::Parameter param;
     param.name = name;
-    param.value = pv;
+    param.value = parameterValueFrom(v);
     req->parameters.push_back(param);
-    auto fut = cam_set_client_->async_send_request(req);
-    if (fut.wait_for(500ms) != std::future_status::ready) {
-      *err = "相机节点响应超时";
-      return false;
-    }
-    auto resp = fut.get();
-    if (!resp || resp->results.empty()) {
-      *err = "相机节点无响应";
-      return false;
-    }
-    if (!resp->results[0].successful) {
-      *err = resp->results[0].reason.empty() ? "相机节点拒绝了该值" : resp->results[0].reason;
-      return false;
-    }
+
+    remote_sent_at_ = std::chrono::steady_clock::now();
+    remote_pending_name_ = name;  // 超时应答里要带上 name，PC 端才能按 id 对上
+    remote_pending_.store(true);
+    *deferred = true;
+
+    const std::string value_json = v.toJson();
+    cam_set_client_->async_send_request(
+        req, [this, name, value_json](rclcpp::Client<
+                                          rcl_interfaces::srv::SetParameters>::SharedFuture fut) {
+          std::string reply;
+          auto resp = fut.get();
+          // 三种应答都带 "name"，ParamTuner::pushReply 靠它找回请求 id（PC 端按 id 关联应答）
+          const std::string name_field = "\"name\":\"" + yq_dart_aim::jsonEscape(name) + "\"";
+          if (!resp || resp->results.empty()) {
+            reply = "{\"ok\":false," + name_field + ",\"error\":\"相机节点无响应\"}";
+          } else if (!resp->results[0].successful) {
+            reply = "{\"ok\":false," + name_field + ",\"error\":\"" +
+                    yq_dart_aim::jsonEscape(resp->results[0].reason.empty()
+                                                ? std::string("相机节点拒绝了该值")
+                                                : resp->results[0].reason) +
+                    "\"}";
+          } else {
+            reply = "{\"ok\":true," + name_field + ",\"value\":" + value_json +
+                    ",\"node\":\"hik_camera\"}";
+          }
+          remote_pending_.store(false);
+          tuner_.pushReply(reply);
+          remote_pending_name_.clear();
+        });
     return true;
   }
 
@@ -350,8 +554,11 @@ public:
     m["backend"] = yq_dart_aim::backendName(infer_backend_);
     m["target_class"] = className(currentWantClass());
     m["serial_connected"] = serial_manager_.hasValidData() ? "yes" : "no";
+    m["serial_port_open"] = serial_manager_.isEnabled() && serial_manager_.isConnected() ? "yes" : "no";
+    m["infer_fails"] = std::to_string(model_detector_.inferFailStreak());
     m["last_detection_ms"] = std::to_string(
         static_cast<long long>(model_detector_.resultAgeMs()));
+    m["fps"] = std::to_string(static_cast<long long>(measured_fps_));
     std::lock_guard<std::mutex> lock(status_mutex_);
     char buf[32];
     snprintf(buf, sizeof(buf), "%.1f", status_err_x_);
@@ -360,260 +567,314 @@ public:
     return m;
   }
 
-  // ---- SAVE：把当前值写回 yaml ----
+  // ---- SAVE：把当前值写进运行时覆盖层（V-02/V-19）----
+  // 写 $DART_CONFIG_DIR/params_runtime.yaml（本节点）与 camera_params_runtime.yaml（相机节点）。
+  // 任何一项读不到/写失败都在返回里逐项报出来，不再静默跳过。
   bool tunerSave(std::string* err) {
-    const std::string root = "/root/dart_ws_on/src/yq_dart_aim/config/params.yaml";
-    const std::string cam = "/root/dart_ws_on/src/ros2_hik_camera/config/camera_params.yaml";
-
-    std::vector<std::pair<std::string, yq_dart_aim::YamlValue>> dart_items;
-    std::vector<std::pair<std::string, yq_dart_aim::YamlValue>> cam_items;
+    std::vector<std::pair<std::string, YamlValue>> dart_items;
+    std::vector<std::pair<std::string, YamlValue>> cam_items;
+    std::vector<std::string> failed;
     for (const auto& meta : yq_dart_aim::paramRegistry()) {
-      yq_dart_aim::ParamValue v;
-      if (!tunerGet(meta.name, &v)) continue;
-      yq_dart_aim::YamlValue yv;
-      switch (meta.type) {
-        case yq_dart_aim::ParamType::kInt:
-          yv.kind = yq_dart_aim::YamlValue::Kind::kInt;
-          yv.num = static_cast<double>(v.i);
-          break;
-        case yq_dart_aim::ParamType::kDouble:
-          yv.kind = yq_dart_aim::YamlValue::Kind::kDouble;
-          yv.num = v.d;
-          break;
-        case yq_dart_aim::ParamType::kBool:
-          yv.kind = yq_dart_aim::YamlValue::Kind::kBool;
-          yv.flag = v.b;
-          break;
-        default:
-          yv.kind = yq_dart_aim::YamlValue::Kind::kString;
-          yv.str = v.s;
-          break;
+      ParamValue v;
+      if (!tunerGet(meta.name, &v)) {
+        if (meta.owner == yq_dart_aim::ParamOwner::kHikCamera) {
+          failed.push_back(meta.name + ": 相机节点不可达，未保存");
+        } else {
+          failed.push_back(meta.name + ": 读取失败，未保存");
+        }
+        continue;
       }
+      const YamlValue yv = yamlFromValue(meta.type, v);
       if (meta.owner == yq_dart_aim::ParamOwner::kHikCamera) {
         cam_items.emplace_back(meta.name, yv);
       } else {
         dart_items.emplace_back(meta.name, yv);
       }
     }
+
+    const std::vector<std::string> header = {
+        "yq_dart_aim 运行时参数覆盖层 —— 由串口/网络调参 SAVE 自动生成，请勿手改格式",
+        "加载顺序：params.yaml(包内默认) -> profiles/<platform>.yaml -> 本文件（后者覆盖前者）",
+        "删除本文件即可恢复打包默认值；相机参数见同目录 camera_params_runtime.yaml",
+    };
     std::string e1;
-    if (!yq_dart_aim::updateYamlFile(root, "dart_aim_node", dart_items, &e1)) {
-      *err = e1;
+    const bool dart_written =
+        yq_dart_aim::writeYamlFile(runtimeYamlPath(), kNodeSection, header, dart_items, &e1);
+    if (!dart_written) {
+      failed.push_back("params_runtime.yaml: " + e1);
+    }
+    if (!cam_items.empty()) {
+      const std::vector<std::string> cam_header = {
+          "hik_camera 运行时参数覆盖层 —— 由 dart_aim_node 调参 SAVE 自动生成",
+          "由 hik_camera.launch.py 叠加在 camera_params.yaml 之后；删除即可恢复默认值",
+      };
+      std::string e2;
+      if (!yq_dart_aim::writeYamlFile(cameraRuntimeYamlPath(), "hik_camera", cam_header, cam_items,
+                                      &e2)) {
+        failed.push_back("camera_params_runtime.yaml: " + e2);
+      }
+    }
+
+    if (!failed.empty()) {
+      std::string joined = dart_written ? "本节点参数已写入 params_runtime.yaml；未保存项: "
+                                        : "保存失败: ";
+      for (size_t i = 0; i < failed.size(); ++i) {
+        if (i > 0) joined += "; ";
+        joined += failed[i];
+      }
+      *err = joined;
+      RCLCPP_ERROR(this->get_logger(), "调参 SAVE 部分失败: %s", joined.c_str());
       return false;
     }
-    std::string e2;
-    if (!cam_items.empty() && !yq_dart_aim::updateYamlFile(cam, "hik_camera", cam_items, &e2)) {
-      *err = e2;
-      return false;
-    }
-    RCLCPP_INFO(this->get_logger(), "串口调参 SAVE: 已写回 %zu 项到 params.yaml, %zu 项到 camera_params.yaml",
-                dart_items.size(), cam_items.size());
+    RCLCPP_INFO(this->get_logger(), "调参 SAVE: 已写回 %zu 项到 %s, %zu 项到 %s",
+                dart_items.size(), runtimeYamlPath().c_str(), cam_items.size(),
+                cameraRuntimeYamlPath().c_str());
     return true;
   }
 
   // ---- 预设 ----
   std::vector<std::string> listPresets() {
     std::vector<std::string> out;
-    for (const auto& p : presetNames()) {
-      out.push_back(p.stem().string());
-    }
-    return out;
-  }
-
-  std::vector<std::filesystem::path> presetNames() const {
-    std::vector<std::filesystem::path> out;
-    for (const auto& entry : std::filesystem::directory_iterator(presetDir())) {
-      if (entry.path().extension() == ".yaml") out.push_back(entry.path());
+    std::set<std::string> seen;
+    for (const auto& dir : presetDirs()) {
+      std::error_code ec;
+      if (!std::filesystem::is_directory(dir, ec)) continue;
+      for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (entry.path().extension() != ".yaml") continue;
+        const std::string stem = entry.path().stem().string();
+        if (seen.insert(stem).second) out.push_back(stem);  // 用户目录优先，同名不重复
+      }
     }
     std::sort(out.begin(), out.end());
     return out;
   }
 
-  std::filesystem::path presetDir() const {
-    return std::filesystem::path("/root/dart_ws_on/src/yq_dart_aim/config/presets");
-  }
-
+  // 加载预设（V-20）：用 ParamValue::fromString 统一解析，非法/越界逐项统计并回报
   bool loadPreset(const std::string& name, std::string* err) {
-    const std::filesystem::path path = presetDir() / (name + ".yaml");
-    if (!std::filesystem::exists(path)) {
+    if (name.empty() || name.find('/') != std::string::npos || name.find("..") != std::string::npos ||
+        name.find('\\') != std::string::npos) {
+      *err = "预设名非法: " + name;
+      return false;
+    }
+    std::filesystem::path path;
+    for (const auto& dir : presetDirs()) {
+      const std::filesystem::path candidate = dir / (name + ".yaml");
+      if (std::filesystem::exists(candidate)) {
+        path = candidate;
+        break;
+      }
+    }
+    if (path.empty()) {
       *err = "预设不存在: " + name;
       return false;
     }
     std::ifstream f(path);
-    std::vector<std::pair<std::string, yq_dart_aim::YamlValue>> items;
+    if (!f.good()) {
+      *err = "预设打不开: " + path.string();
+      return false;
+    }
+
+    int applied = 0;
+    std::vector<std::string> skipped;
     std::string line;
     while (std::getline(f, line)) {
-      const std::string t = trim(line);
-      if (t.empty() || t[0] == '#' || t[0] == '_') continue;
+      const std::string t = trimStr(line);
+      if (t.empty() || t[0] == '#' || t[0] == '_') continue;  // 注释与 _label/_desc/_time 元数据
       const size_t colon = t.find(':');
       if (colon == std::string::npos) continue;
-      const std::string key = trim(t.substr(0, colon));
-      const std::string val = trim(t.substr(colon + 1));
+      const std::string key = trimStr(t.substr(0, colon));
+      const std::string val = trimStr(t.substr(colon + 1));
       if (val.empty()) continue;
-      const yq_dart_aim::ParamMeta* meta = yq_dart_aim::findParam(key);
-      if (meta == nullptr) continue;  // 预设里的旧参数名直接忽略
-      yq_dart_aim::ParamValue v;
-      bool ok = false;
-      switch (meta->type) {
-        case yq_dart_aim::ParamType::kInt:
-          v.type = yq_dart_aim::ParamValue::Type::kInt;
-          v.i = std::strtoll(val.c_str(), nullptr, 10);
-          break;
-        case yq_dart_aim::ParamType::kDouble:
-          v.type = yq_dart_aim::ParamValue::Type::kDouble;
-          v.d = std::strtod(val.c_str(), nullptr);
-          ok = true;
-          break;
-        case yq_dart_aim::ParamType::kBool:
-          v.type = yq_dart_aim::ParamValue::Type::kBool;
-          v.b = (val == "true" || val == "1");
-          break;
-        default:
-          v.type = yq_dart_aim::ParamValue::Type::kString;
-          v.s = val;
-          break;
+      const ParamMeta* meta = yq_dart_aim::findParam(key);
+      if (meta == nullptr) {
+        skipped.push_back(key + "(未知参数)");
+        continue;
       }
-      if (meta->type == yq_dart_aim::ParamType::kInt) ok = true;
-      if (meta->type == yq_dart_aim::ParamType::kBool) ok = true;
-      if (meta->type == yq_dart_aim::ParamType::kString) ok = true;
-      if (!ok) continue;
-      yq_dart_aim::YamlValue yv;
-      yv.kind = (meta->type == yq_dart_aim::ParamType::kInt)
-                    ? yq_dart_aim::YamlValue::Kind::kInt
-                    : (meta->type == yq_dart_aim::ParamType::kDouble)
-                          ? yq_dart_aim::YamlValue::Kind::kDouble
-                          : (meta->type == yq_dart_aim::ParamType::kBool)
-                                ? yq_dart_aim::YamlValue::Kind::kBool
-                                : yq_dart_aim::YamlValue::Kind::kString;
-      yv.num = (meta->type == yq_dart_aim::ParamType::kInt) ? static_cast<double>(v.i) : v.d;
-      yv.flag = v.b;
-      yv.str = v.s;
-      items.emplace_back(key, yv);
+      if (!meta->tunable) {
+        skipped.push_back(key + "(不支持运行期修改)");
+        continue;
+      }
+      if (meta->owner == yq_dart_aim::ParamOwner::kHikCamera) {
+        skipped.push_back(key + "(相机参数请单独 SET)");
+        continue;
+      }
+      bool ok = false;
+      const ParamValue v = ParamValue::fromString(val, valueTypeOf(meta->type), &ok);
+      if (!ok) {
+        skipped.push_back(key + "(值格式不对: " + val + ")");
+        continue;
+      }
       std::string e;
-      tunerSet(key, v, &e);
+      bool deferred = false;
+      if (tunerSet(key, v, &e, &deferred)) {
+        ++applied;
+      } else {
+        skipped.push_back(key + "(" + (e.empty() ? "被拒绝" : e) + ")");
+      }
     }
-    RCLCPP_INFO(this->get_logger(), "串口调参: 已加载预设 %s（%zu 项，注意尚未落盘，需 SAVE）",
-                name.c_str(), items.size());
+
+    std::string summary = "预设 " + name + ": 已应用 " + std::to_string(applied) + " 项";
+    if (!skipped.empty()) {
+      summary += "，跳过 " + std::to_string(skipped.size()) + " 项: ";
+      for (size_t i = 0; i < skipped.size(); ++i) {
+        if (i > 0) summary += ", ";
+        summary += skipped[i];
+      }
+      RCLCPP_WARN(this->get_logger(), "调参 %s（注意尚未落盘，需 SAVE）", summary.c_str());
+    } else {
+      RCLCPP_INFO(this->get_logger(), "调参 %s（注意尚未落盘，需 SAVE）", summary.c_str());
+    }
+    *err = summary;  // cmdLoad 只在返回 false 时用 err；这里留给日志
     return true;
   }
 
-  ~DartAimNode() override {
-    tuner_.stop();
-    // 停止调试发布线程
-    stop_debug_.store(true);
-    new_debug_frame_.store(true);  // 唤醒线程
-    if (debug_thread_.joinable()) {
-      debug_thread_.join();
-    }
-    serial_manager_.stopMonitoring();
-  }
-
 private:
-  // ==================== 参数声明 ====================
-  void declareParameters() {
-    // HSV 阈值
-    if (!this->has_parameter("h_min")) this->declare_parameter("h_min", yq_dart_aim::defaults::H_MIN);
-    if (!this->has_parameter("s_min")) this->declare_parameter("s_min", yq_dart_aim::defaults::S_MIN);
-    if (!this->has_parameter("v_min")) this->declare_parameter("v_min", yq_dart_aim::defaults::V_MIN);
-    if (!this->has_parameter("h_max")) this->declare_parameter("h_max", yq_dart_aim::defaults::H_MAX);
-    if (!this->has_parameter("s_max")) this->declare_parameter("s_max", yq_dart_aim::defaults::S_MAX);
-    if (!this->has_parameter("v_max")) this->declare_parameter("v_max", yq_dart_aim::defaults::V_MAX);
-
-    // 偏移
-    if (!this->has_parameter("offset_y")) this->declare_parameter("offset_y", yq_dart_aim::defaults::OFFSET_Y);
-
-    // 串口
-    if (!this->has_parameter("bound_rate")) this->declare_parameter("bound_rate", yq_dart_aim::defaults::BAUD_RATE);
-    if (!this->has_parameter("usart_port")) this->declare_parameter("usart_port", std::string("/dev/ttyACM0"));
-    if (!this->has_parameter("use_serial")) this->declare_parameter("use_serial", yq_dart_aim::defaults::USE_SERIAL);
-
-    // 调试输出
-    if (!this->has_parameter("publish_debug_image")) this->declare_parameter("publish_debug_image", yq_dart_aim::defaults::PUBLISH_DEBUG_IMAGE);
-    if (!this->has_parameter("publish_compressed_mask")) this->declare_parameter("publish_compressed_mask", yq_dart_aim::defaults::PUBLISH_COMPRESSED_MASK);
-    if (!this->has_parameter("enable_record")) this->declare_parameter("enable_record", yq_dart_aim::defaults::ENABLE_RECORD);
-    // 调试图限速。JPEG 编码 1280x720 实测约 20ms/帧，跟着相机满帧率发的话
-    // 单这一项就要占掉两个多核，图像回调会被拖垮、连带动慢瞄准。
-    if (!this->has_parameter("debug_max_fps")) this->declare_parameter("debug_max_fps", 10);
-
-    // 串口调参（PC 端用 tools/tune.py；端口为空则关闭）
-    if (!this->has_parameter("tune_port")) this->declare_parameter("tune_port", yq_dart_aim::defaults::TUNE_PORT);
-    if (!this->has_parameter("tune_baud")) this->declare_parameter("tune_baud", yq_dart_aim::defaults::TUNE_BAUD);
-
-    // 图像话题
-    if (!this->has_parameter("image_topic")) this->declare_parameter("image_topic", std::string("/image_raw"));
-    // 相机端直出的 JPEG 话题；留空则退回订阅 raw /image_raw
-    if (!this->has_parameter("image_topic_compressed")) this->declare_parameter("image_topic_compressed", std::string("/image_raw/jpeg"));
-
-    // 图像裁剪
-    if (!this->has_parameter("crop_width")) this->declare_parameter("crop_width", yq_dart_aim::defaults::CROP_WIDTH);
-    if (!this->has_parameter("crop_height")) this->declare_parameter("crop_height", yq_dart_aim::defaults::CROP_HEIGHT);
-
-    // 目标筛选
-    if (!this->has_parameter("p_err")) this->declare_parameter("p_err", yq_dart_aim::defaults::P_ERR);
-    if (!this->has_parameter("morph_kernel_size")) this->declare_parameter("morph_kernel_size", yq_dart_aim::defaults::MORPH_KERNEL_SIZE);
-    if (!this->has_parameter("morph_dilate_kernel_size")) this->declare_parameter("morph_dilate_kernel_size", yq_dart_aim::defaults::MORPH_DILATE_KERNEL_SIZE);
-    if (!this->has_parameter("max_area")) this->declare_parameter("max_area", yq_dart_aim::defaults::MAX_AREA);
-
-    // 模型检测
-    // model_path: BPU 上是切好后处理导出的 .bin；开发机(cv::dnn)上是同一个 .onnx
-    if (!this->has_parameter("use_model")) this->declare_parameter("use_model", false);
-    if (!this->has_parameter("model_path")) this->declare_parameter("model_path", std::string(""));
-    if (!this->has_parameter("infer_backend")) this->declare_parameter("infer_backend", DART_DEFAULT_INFER_BACKEND);
-    if (!this->has_parameter("model_path_cpu")) this->declare_parameter("model_path_cpu", std::string(""));
-    if (!this->has_parameter("model_path_bpu")) this->declare_parameter("model_path_bpu", std::string(""));
-    if (!this->has_parameter("conf_threshold")) this->declare_parameter("conf_threshold", 0.25);
-    if (!this->has_parameter("model_nms_threshold")) this->declare_parameter("model_nms_threshold", 0.7);
-    if (!this->has_parameter("model_input_width")) this->declare_parameter("model_input_width", 768);
-    if (!this->has_parameter("model_input_height")) this->declare_parameter("model_input_height", 576);
-    if (!this->has_parameter("model_default_target")) this->declare_parameter("model_default_target", yq_dart_aim::defaults::MODEL_DEFAULT_TARGET);
-    if (!this->has_parameter("model_result_max_age_ms")) this->declare_parameter("model_result_max_age_ms", yq_dart_aim::defaults::MODEL_MAX_RESULT_AGE_MS);
-
-    // 偏移查找表（默认值与 config/params.yaml 一致）
-    if (!this->has_parameter("offset_0_0")) this->declare_parameter("offset_0_0", 35.0);
-    if (!this->has_parameter("offset_0_1")) this->declare_parameter("offset_0_1", 35.0);
-    if (!this->has_parameter("offset_0_2")) this->declare_parameter("offset_0_2", 35.0);
-    if (!this->has_parameter("offset_0_3")) this->declare_parameter("offset_0_3", 35.0);
-    if (!this->has_parameter("offset_1_0")) this->declare_parameter("offset_1_0", 35.0);
-    if (!this->has_parameter("offset_1_1")) this->declare_parameter("offset_1_1", 35.0);
-    if (!this->has_parameter("offset_1_2")) this->declare_parameter("offset_1_2", 35.0);
-    if (!this->has_parameter("offset_1_3")) this->declare_parameter("offset_1_3", 35.0);
-    if (!this->has_parameter("offset_2_0")) this->declare_parameter("offset_2_0", 12.0);
-    if (!this->has_parameter("offset_2_1")) this->declare_parameter("offset_2_1", 29.0);
-    if (!this->has_parameter("offset_2_2")) this->declare_parameter("offset_2_2", 34.0);
-    if (!this->has_parameter("offset_2_3")) this->declare_parameter("offset_2_3", 30.0);
-
-    // 加载偏移查找表
-    for (int t = 0; t < 3; t++) {
-      for (int d = 0; d < 4; d++) {
-        char name[16];
-        snprintf(name, sizeof(name), "offset_%d_%d", t, d);
-        offset_lookup_[t][d] = this->get_parameter(name).as_double();
-      }
+  // ==================== 路径 ====================
+  static std::string shareDir() {
+    try {
+      return ament_index_cpp::get_package_share_directory("yq_dart_aim");
+    } catch (const std::exception&) {
+      return ".";
     }
   }
 
-  // ==================== 模型参数 ====================
+  // 配置目录：$DART_CONFIG_DIR 优先；没设则退化为 <包 share>/config
+  // （退化时 SAVE 仍能成功，但下次 colcon build 会被覆盖 —— 启动日志会提示）
+  static std::string configDir() {
+    const char* env = std::getenv("DART_CONFIG_DIR");
+    if (env != nullptr && env[0] != '\0') return env;
+    return (std::filesystem::path(shareDir()) / "config").string();
+  }
+
+  static std::string runtimeYamlPath() {
+    return (std::filesystem::path(configDir()) / "params_runtime.yaml").string();
+  }
+  static std::string cameraRuntimeYamlPath() {
+    return (std::filesystem::path(configDir()) / "camera_params_runtime.yaml").string();
+  }
+
+  static std::vector<std::filesystem::path> presetDirs() {
+    return {std::filesystem::path(configDir()) / "presets",
+            std::filesystem::path(shareDir()) / "presets"};
+  }
+
+  // tune_port 的"设备路径"：tcp:8766 / :8766 不是设备，返回空串以便 sameDevicePath 直接判否
+  std::string tunePortDevice() const {
+    const std::string port = getString("tune_port");
+    const size_t colon = port.find(':');
+    if (colon != std::string::npos) {
+      const std::string head = port.substr(0, colon);
+      if (head == "tcp" || head.empty()) return "";
+    }
+    return port;
+  }
+
   // 相对模型路径统一按 <包 share>/model/ 解析：
   //   params.yaml 里直接写 praysky_coord_576x768_cut.onnx 即可，
-  //   RDK X5 与 x86 共用一套配置，不再写死 /root/dart_ws_on 这类绝对路径。
+  //   RDK X5 与 x86 共用一套配置，不再写死绝对路径。
   static std::string resolveModelPath(const std::string& path) {
     if (path.empty() || path.front() == '/') {
       return path;
     }
-    try {
-      const std::string share = ament_index_cpp::get_package_share_directory("yq_dart_aim");
-      return (std::filesystem::path(share) / "model" / path).string();
-    } catch (const std::exception&) {
-      return path;
+    return (std::filesystem::path(shareDir()) / "model" / path).string();
+  }
+
+  // ==================== 参数声明（注册表驱动）====================
+  void declareParameters() {
+    // 自动声明（NodeOptions）已经把 yaml 里出现的键声明成参数了；
+    // 这里只补 yaml 没给的键，用注册表的 def 兜底（def 与 params.yaml 保持一致）
+    for (const auto& meta : yq_dart_aim::paramRegistry()) {
+      if (this->has_parameter(meta.name)) continue;
+      this->declare_parameter(meta.name,
+                              parameterFromText(meta.name, meta.type, meta.def ? meta.def : ""));
+    }
+    // 偏移查找表
+    for (int t = 0; t < 3; ++t) {
+      for (int d = 0; d < 4; ++d) {
+        const std::string name = "offset_" + std::to_string(t) + "_" + std::to_string(d);
+        offset_lookup_[static_cast<size_t>(t)][static_cast<size_t>(d)] = getDouble(name);
+      }
     }
   }
 
+  // ---- 容错的参数读取：yaml 里把 double 写成整数字面量（max_area: 130）时
+  //      参数会被声明成 INTEGER，直接 as_double() 会抛 ParameterTypeException ----
+  int64_t getInt(const std::string& name) const {
+    const rclcpp::Parameter p = this->get_parameter(name);
+    if (p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) return paramAsInt(p);
+    if (p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) {
+      return static_cast<int64_t>(std::llround(paramAsDouble(p)));
+    }
+    RCLCPP_ERROR(this->get_logger(), "参数 %s 类型不是数值，按 0 处理", name.c_str());
+    return 0;
+  }
+  double getDouble(const std::string& name) const {
+    const rclcpp::Parameter p = this->get_parameter(name);
+    if (p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) return paramAsDouble(p);
+    if (p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) {
+      return static_cast<double>(paramAsInt(p));
+    }
+    RCLCPP_ERROR(this->get_logger(), "参数 %s 类型不是数值，按 0.0 处理", name.c_str());
+    return 0.0;
+  }
+  bool getBool(const std::string& name) const {
+    const rclcpp::Parameter p = this->get_parameter(name);
+    if (p.get_type() == rclcpp::ParameterType::PARAMETER_BOOL) return p.as_bool();
+    RCLCPP_ERROR(this->get_logger(), "参数 %s 类型不是 bool，按 false 处理", name.c_str());
+    return false;
+  }
+  std::string getString(const std::string& name) const {
+    const rclcpp::Parameter p = this->get_parameter(name);
+    if (p.get_type() == rclcpp::ParameterType::PARAMETER_STRING) return p.as_string();
+    RCLCPP_ERROR(this->get_logger(), "参数 %s 类型不是 string，按空串处理", name.c_str());
+    return "";
+  }
+
+  // V-38：yaml 里写错名字的键不再静默失效，启动时点名
+  void auditDeclaredParameters() {
+    std::set<std::string> known;
+    for (const auto& meta : yq_dart_aim::paramRegistry()) known.insert(meta.name);
+    known.insert("use_sim_time");
+    for (const auto& name : this->list_parameters(
+             {rclcpp::ParameterType::PARAMETER_BOOL, rclcpp::ParameterType::PARAMETER_INTEGER,
+              rclcpp::ParameterType::PARAMETER_DOUBLE, rclcpp::ParameterType::PARAMETER_STRING})
+             .names) {
+      if (known.count(name) == 0) {
+        RCLCPP_WARN(this->get_logger(),
+                    "参数 '%s' 不在注册表里（yaml 键名拼错？），本节点不会使用它", name.c_str());
+      }
+    }
+    // 注册表要求 double、yaml 却给了整数字面量：能工作（getInt/getDouble 容错），
+    // 但 ros2 param set / 调参 SET 会因类型不匹配被 rclcpp 拒绝，提示改成 x.0
+    for (const auto& meta : yq_dart_aim::paramRegistry()) {
+      if (!this->has_parameter(meta.name)) continue;
+      const auto t = this->get_parameter(meta.name).get_type();
+      if (meta.type == ParamType::kDouble && t == rclcpp::ParameterType::PARAMETER_INTEGER) {
+        RCLCPP_WARN(this->get_logger(),
+                    "参数 '%s' 应为 double，yaml 里请写成带小数点的字面量（如 130.0）", meta.name);
+      }
+    }
+  }
+
+  // V-37：启动时把全部生效参数打一遍，赛后复盘有据可查
+  void logEffectiveParameters() {
+    RCLCPP_INFO(this->get_logger(), "---- 生效参数 ----");
+    for (const auto& meta : yq_dart_aim::paramRegistry()) {
+      ParamValue v;
+      if (!tunerGet(meta.name, &v)) continue;
+      RCLCPP_INFO(this->get_logger(), "  %s = %s  (%s)", meta.name, v.toJson().c_str(), meta.label);
+    }
+  }
+
+  // ==================== 模型参数 ====================
   yq_dart_aim::ModelParams buildModelParams() const {
     yq_dart_aim::ModelParams p;
     p.backend = infer_backend_;
     // 分后端的模型路径：model_path_{cpu,bpu} 为空时回退到通用 model_path
-    const std::string cpu_path = this->get_parameter("model_path_cpu").as_string();
-    const std::string bpu_path = this->get_parameter("model_path_bpu").as_string();
-    const std::string common_path = this->get_parameter("model_path").as_string();
+    const std::string cpu_path = getString("model_path_cpu");
+    const std::string bpu_path = getString("model_path_bpu");
+    const std::string common_path = getString("model_path");
     switch (p.backend) {
       case yq_dart_aim::InferBackend::kBpu:
         p.model_path = bpu_path.empty() ? common_path : bpu_path;
@@ -623,12 +884,20 @@ private:
         break;
     }
     p.model_path = resolveModelPath(p.model_path);
-    p.conf_threshold = static_cast<float>(this->get_parameter("conf_threshold").as_double());
-    p.nms_threshold = static_cast<float>(this->get_parameter("model_nms_threshold").as_double());
-    p.input_width = static_cast<int>(this->get_parameter("model_input_width").as_int());
-    p.input_height = static_cast<int>(this->get_parameter("model_input_height").as_int());
-    p.max_result_age_ms = static_cast<int>(this->get_parameter("model_result_max_age_ms").as_int());
+    p.conf_threshold = static_cast<float>(getDouble("conf_threshold"));
+    p.nms_threshold = static_cast<float>(getDouble("model_nms_threshold"));
+    p.input_width = static_cast<int>(getInt("model_input_width"));
+    p.input_height = static_cast<int>(getInt("model_input_height"));
+    p.max_result_age_ms = effectiveMaxResultAgeMs(static_cast<int>(getInt("model_result_max_age_ms")));
+    p.intraop_threads = static_cast<int>(getInt("ort_threads"));
     return p;
+  }
+
+  // V-03：model_result_max_age_ms=0 表示"自动"——BPU 默认 250ms 防卡死，其它后端不限制
+  int effectiveMaxResultAgeMs(int configured) const {
+    if (configured > 0) return configured;
+    return infer_backend_ == yq_dart_aim::InferBackend::kBpu ? yq_dart_aim::MODEL_AUTO_MAX_AGE_BPU_MS
+                                                             : 0;
   }
 
   // 尝试进入模型模式。任何一步失败都明确报错并返回 false（由调用方退回 HSV）。
@@ -637,7 +906,7 @@ private:
       return true;  // 已经加载过
     }
     if (!this->has_parameter("infer_backend")) return false;
-    const std::string backend_text = this->get_parameter("infer_backend").as_string();
+    const std::string backend_text = getString("infer_backend");
     if (!yq_dart_aim::parseInferBackendOrAuto(backend_text, infer_backend_)) {
       RCLCPP_ERROR(this->get_logger(),
                    "infer_backend='%s' 无法识别或没有可用后端（可用: auto / CPU / BPU / OpenVINO / DNN）",
@@ -652,6 +921,11 @@ private:
                    yq_dart_aim::backendName(mp.backend));
       return false;
     }
+    if (mp.max_result_age_ms > 0 && getInt("model_result_max_age_ms") == 0) {
+      RCLCPP_INFO(this->get_logger(),
+                  "model_result_max_age_ms=0 -> 后端 %s 自动取 %d ms（推理卡死/失败时不再沿用旧结果）",
+                  yq_dart_aim::backendName(mp.backend), mp.max_result_age_ms);
+    }
     if (!model_detector_.loadModel(mp)) {
       RCLCPP_ERROR(this->get_logger(),
                    "模型加载失败: 后端=%s 路径=%s，已退回 HSV 模式"
@@ -659,47 +933,47 @@ private:
                    yq_dart_aim::backendName(mp.backend), mp.model_path.c_str());
       return false;
     }
-    RCLCPP_INFO(this->get_logger(), "模型模式已启用: 后端=%s 路径=%s (输入 %dx%d)",
+    RCLCPP_INFO(this->get_logger(), "模型模式已启用: 后端=%s 路径=%s (输入 %dx%d, 线程 %d)",
                 yq_dart_aim::backendName(mp.backend), mp.model_path.c_str(),
-                mp.input_width, mp.input_height);
+                mp.input_width, mp.input_height, mp.intraop_threads);
     return true;
   }
 
   // ==================== 缓存参数更新 ====================
   void updateCachedParams() {
     // 图像处理参数
-    image_params_.crop_width = this->get_parameter("crop_width").as_int();
-    image_params_.crop_height = this->get_parameter("crop_height").as_int();
-    image_params_.h_min = this->get_parameter("h_min").as_int();
-    image_params_.s_min = this->get_parameter("s_min").as_int();
-    image_params_.v_min = this->get_parameter("v_min").as_int();
-    image_params_.h_max = this->get_parameter("h_max").as_int();
-    image_params_.s_max = this->get_parameter("s_max").as_int();
-    image_params_.v_max = this->get_parameter("v_max").as_int();
-    image_params_.morph_kernel_size = this->get_parameter("morph_kernel_size").as_int();
-    image_params_.morph_dilate_kernel_size = this->get_parameter("morph_dilate_kernel_size").as_int();
+    image_params_.crop_width = static_cast<int>(getInt("crop_width"));
+    image_params_.crop_height = static_cast<int>(getInt("crop_height"));
+    image_params_.h_min = static_cast<int>(getInt("h_min"));
+    image_params_.s_min = static_cast<int>(getInt("s_min"));
+    image_params_.v_min = static_cast<int>(getInt("v_min"));
+    image_params_.h_max = static_cast<int>(getInt("h_max"));
+    image_params_.s_max = static_cast<int>(getInt("s_max"));
+    image_params_.v_max = static_cast<int>(getInt("v_max"));
+    image_params_.morph_kernel_size = static_cast<int>(getInt("morph_kernel_size"));
+    image_params_.morph_dilate_kernel_size = static_cast<int>(getInt("morph_dilate_kernel_size"));
 
     // 目标检测参数
-    detect_params_.max_area = this->get_parameter("max_area").as_double();
+    detect_params_.min_area = getDouble("min_area");
+    detect_params_.max_area = getDouble("max_area");
 
     // 坐标计算参数
-    calc_params_.p_err = this->get_parameter("p_err").as_double();
-    calc_params_.offset_y = this->get_parameter("offset_y").as_double();
+    calc_params_.p_err = getDouble("p_err");
+    calc_params_.offset_y = getDouble("offset_y");
 
     // 调试选项
-    publish_debug_image_ = this->get_parameter("publish_debug_image").as_bool();
-    publish_compressed_mask_ = this->get_parameter("publish_compressed_mask").as_bool();
-    debug_max_fps_ = std::max(1, static_cast<int>(this->get_parameter("debug_max_fps").as_int()));
+    publish_debug_image_.store(getBool("publish_debug_image"));
+    publish_compressed_mask_.store(getBool("publish_compressed_mask"));
+    debug_max_fps_ = std::max(1, static_cast<int>(getInt("debug_max_fps")));
     last_debug_time_ = 0.0;
-    use_serial_ = this->get_parameter("use_serial").as_bool();
-    model_default_target_ = clampTargetId(this->get_parameter("model_default_target").as_int());
+    model_default_target_ = clampTargetId(static_cast<int>(getInt("model_default_target")));
   }
 
   static int clampTargetId(int v) {
     return std::max(0, std::min(yq_dart_aim::MAX_TARGET_ID, v));
   }
 
-  // 模型相关参数改动后热重载。
+  // 模型结构参数改动后热重载。
   // 注意：on_set_parameters 回调执行期间 get_parameter() 读到的还是旧值
   // （新值要等回调返回后才提交），所以真正的重载交给一个 50ms 的一次性定时器，
   // 由执行器在回调结束之后触发。
@@ -718,61 +992,14 @@ private:
   }
 
   const char* currentModeName() const {
-    return (use_model_ && model_detector_.isReady()) ? "model" : "hsv";
+    return (use_model_.load() && model_detector_.isReady()) ? "model" : "hsv";
   }
 
-  // 当前"要打"的模型类别 id（-1 = 不瞄准）
+  // 当前"要打"的模型类别 id（-1 = 不瞄准）。给 STATUS 用。
   int currentWantClass() const {
     const bool serial_has_hint = serial_manager_.hasValidData();
     return yq_dart_aim::ModelDetector::classIdForTarget(
         serial_has_hint ? current_target_ : model_default_target_);
-  }
-
-  static std::string trim(const std::string& s) {
-    size_t b = s.find_first_not_of(" \t\r\n");
-    if (b == std::string::npos) return "";
-    size_t e = s.find_last_not_of(" \t\r\n");
-    return s.substr(b, e - b + 1);
-  }
-
-  // 判断 tune_port 和 usart_port 是否可能是同一个设备（宁可多拦，不要误开 MCU 口）
-  //
-  // 真实情况很杂：软链接指向、/dev 下的别名、还没插上导致 realpath 失败……，
-  // 所以这里用"保守判定"：字面相同、解析后相同、或 base 名相同（都算同一设备），
-  // 另外只要 tune_port 看起来是个串口设备（/dev/tty*）且 usart_port 也是，就额外比对
-  // 是否指向同一 tty 前缀。宁可误报（拒绝启动调参）也不要漏报（污染 MCU 链路）。
-  static bool sameDevice(const std::string& a, const std::string& b) {
-    if (a == b) return true;
-    char ra[PATH_MAX] = {0};
-    char rb[PATH_MAX] = {0};
-    const bool oka = realpath(a.c_str(), ra) != nullptr;
-    const bool okb = realpath(b.c_str(), rb) != nullptr;
-    if (oka && okb) return std::string(ra) == std::string(rb);
-
-    auto base = [](const std::string& p) {
-      const size_t slash = p.find_last_of('/');
-      return (slash == std::string::npos) ? p : p.substr(slash + 1);
-    };
-    // realpath 至少一边失败：先看 base 名
-    if (base(a) == base(b)) return true;
-
-    // 一边解析不出来时，如果它是软链接，看链接字面目标是不是另一个设备
-    auto linkTarget = [](const std::string& p, std::string* out) {
-      char buf[PATH_MAX] = {0};
-      const ssize_t n = readlink(p.c_str(), buf, sizeof(buf) - 1);
-      if (n <= 0) return false;
-      *out = std::string(buf, static_cast<size_t>(n));
-      return true;
-    };
-    std::string target;
-    if (!oka && linkTarget(a, &target)) {
-      // /tmp/fake_tune -> /dev/ttyACM0，target 的 base 名和 b 的 base 名一致
-      if (base(target) == base(b)) return true;
-    }
-    if (!okb && linkTarget(b, &target)) {
-      if (base(target) == base(a)) return true;
-    }
-    return false;
   }
 
   static std::string className(int class_id) {
@@ -810,7 +1037,7 @@ private:
   }
 
   void reloadModelIfActive(const char* what) {
-    if (!use_model_) {
+    if (!use_model_.load()) {
       RCLCPP_INFO(this->get_logger(), "%s 已更新（当前非模型模式，未重载）", what);
       return;
     }
@@ -821,112 +1048,286 @@ private:
     RCLCPP_INFO(this->get_logger(), "模型重载(%s)结果: %s", what, currentModeName());
   }
 
-  // ==================== 参数变更回调 ====================
-  rcl_interfaces::msg::SetParametersResult onParamChange(const std::vector<rclcpp::Parameter> &params) {
+  // ==================== 参数变更回调（V-21：范围 + 组合校验）====================
+  rcl_interfaces::msg::SetParametersResult onParamChange(
+      const std::vector<rclcpp::Parameter>& params) {
     rcl_interfaces::msg::SetParametersResult result;
     result.successful = true;
-    result.reason = "";
-    for (const auto &p : params) {
-      if (p.get_name() == "use_serial") {
-        use_serial_ = p.as_bool();
-        serial_manager_.setEnabled(use_serial_);
-        if (use_serial_) serial_manager_.startMonitoring();
-        continue;
-      }
-      if (p.get_name() == "bound_rate") {
-        // 重新初始化串口
-        serial_manager_.stopMonitoring();
-        serial_manager_.initialize(
-          this->get_parameter("usart_port").as_string(), p.as_int());
-        if (use_serial_) serial_manager_.startMonitoring();
-        continue;
-      }
-      if (p.get_name() == "image_topic") {
-        createImageSubscription(p.as_string());
-        RCLCPP_INFO(this->get_logger(), "image subscription changed to %s", p.as_string().c_str());
-      } else if (p.get_name() == "crop_width") {
-        image_params_.crop_width = p.as_int();
-      } else if (p.get_name() == "crop_height") {
-        image_params_.crop_height = p.as_int();
-      } else if (p.get_name() == "h_min") {
-        image_params_.h_min = p.as_int();
-      } else if (p.get_name() == "s_min") {
-        image_params_.s_min = p.as_int();
-      } else if (p.get_name() == "v_min") {
-        image_params_.v_min = p.as_int();
-      } else if (p.get_name() == "h_max") {
-        image_params_.h_max = p.as_int();
-      } else if (p.get_name() == "s_max") {
-        image_params_.s_max = p.as_int();
-      } else if (p.get_name() == "v_max") {
-        image_params_.v_max = p.as_int();
-      } else if (p.get_name() == "offset_y") {
-        calc_params_.offset_y = p.as_double();
-      } else if (p.get_name() == "publish_debug_image") {
-        publish_debug_image_ = p.as_bool();
-      } else if (p.get_name() == "debug_max_fps") {
-        debug_max_fps_ = std::max(1, static_cast<int>(p.as_int()));
-        RCLCPP_INFO(this->get_logger(), "调试图限速: %d fps", debug_max_fps_);
-      } else if (p.get_name() == "publish_compressed_mask") {
-        publish_compressed_mask_ = p.as_bool();
-      } else if (p.get_name() == "enable_record") {
-        enable_record_ = p.as_bool();
-        if (enable_record_) {
-          setupRecordTopics();
-        } else {
-          teardownRecordTopics();
-        }
-      } else if (p.get_name() == "p_err") {
-        calc_params_.p_err = p.as_double();
-        RCLCPP_INFO(this->get_logger(), "p_err updated: %f", calc_params_.p_err);
-      } else if (p.get_name() == "morph_kernel_size") {
-        image_params_.morph_kernel_size = p.as_int();
-      } else if (p.get_name() == "morph_dilate_kernel_size") {
-        image_params_.morph_dilate_kernel_size = p.as_int();
-      } else if (p.get_name() == "max_area") {
-        detect_params_.max_area = p.as_double();
-      } else if (p.get_name() == "use_model") {
-        use_model_ = p.as_bool();
-        sg_filter_x_.reset();  // 切换模式时重置滤波器
-        last_result_seq_ = 0;
-        if (use_model_) {
-          tryEnableModel();
-        } else {
-          model_detector_.unloadModel();
-        }
-        RCLCPP_INFO(this->get_logger(), "当前模式: %s",
-                    use_model_ ? "模型" : "HSV");
-      } else if (p.get_name() == "infer_backend") {
-        yq_dart_aim::InferBackend parsed{};
-        if (!yq_dart_aim::parseInferBackendOrAuto(p.as_string(), parsed)) {
-          result.successful = false;
-          result.reason = "infer_backend 只能是 auto / CPU / BPU / OpenVINO / DNN";
-          continue;
-        }
-        scheduleModelReload("infer_backend");
-      } else if (p.get_name() == "conf_threshold" || p.get_name() == "model_nms_threshold") {
-        scheduleModelReload(p.get_name().c_str());
-      } else if (p.get_name() == "model_path" ||
-                 p.get_name() == "model_path_cpu" || p.get_name() == "model_path_bpu" ||
-                 p.get_name() == "model_input_width" || p.get_name() == "model_input_height") {
-        scheduleModelReload(p.get_name().c_str());
-      } else if (p.get_name() == "model_default_target") {
-        model_default_target_ = clampTargetId(p.as_int());
-        RCLCPP_INFO(this->get_logger(), "无串口提示时的兜底目标: %d (0=不瞄准, 1=前哨站, 2=基地)",
-                    model_default_target_);
-      } else if (p.get_name() == "model_result_max_age_ms") {
-        model_detector_.setMaxResultAgeMs(p.as_int());
-      }
-      if (p.get_name().rfind("offset_", 0) == 0) {
-        int t = 0, d = 0;
-        if (sscanf(p.get_name().c_str(), "offset_%d_%d", &t, &d) == 2 &&
-            t >= 0 && t < 3 && d >= 0 && d < 4) {
-          offset_lookup_[t][d] = p.as_double();
-          RCLCPP_INFO(this->get_logger(), "offset_%d_%d updated: %.2f", t, d, offset_lookup_[t][d]);
-        }
+
+    // ---- 1) 逐项校验（注册表范围 / 奇数核 / 波特率 / 后端名）----
+    for (const auto& p : params) {
+      const ParamMeta* meta = yq_dart_aim::findParam(p.get_name());
+      if (meta == nullptr) continue;  // use_sim_time 等系统参数
+      std::string reason;
+      if (!validateParam(*meta, p, &reason)) {
+        result.successful = false;
+        result.reason = reason;
+        RCLCPP_WARN(this->get_logger(), "拒绝参数 %s: %s", p.get_name().c_str(), reason.c_str());
+        return result;
       }
     }
+
+    // ---- 2) 组合校验（用"本次全部生效后"的值）----
+    // 注意：on_set_parameters 回调执行期间 get_parameter() 读到的还是旧值，
+    // 所以"生效后的值"必须优先从 params 向量里取
+    auto effectiveInt = [&](const char* name) -> int64_t {
+      for (const auto& p : params) {
+        if (p.get_name() == name) {
+          if (p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) return paramAsInt(p);
+          return static_cast<int64_t>(std::llround(paramAsDouble(p)));
+        }
+      }
+      return getInt(name);
+    };
+    auto effectiveDouble = [&](const char* name) -> double {
+      for (const auto& p : params) {
+        if (p.get_name() == name) {
+          if (p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) return paramAsDouble(p);
+          return static_cast<double>(paramAsInt(p));
+        }
+      }
+      return getDouble(name);
+    };
+    auto effectiveStr = [&](const char* name) -> std::string {
+      for (const auto& p : params) {
+        if (p.get_name() == name) return p.as_string();
+      }
+      return getString(name);
+    };
+    // 注：h_min > h_max 现在是合法的"红色回绕"写法（见 ImageProcessor::thresholdHsv），不校验
+    if (effectiveInt("s_min") > effectiveInt("s_max")) {
+      return rejected("s_min 不能大于 s_max");
+    }
+    if (effectiveInt("v_min") > effectiveInt("v_max")) {
+      return rejected("v_min 不能大于 v_max");
+    }
+    if (effectiveDouble("min_area") > effectiveDouble("max_area")) {
+      return rejected("min_area 不能大于 max_area");
+    }
+    // crop 不能超过相机图幅（只在已经收到过图像时才能校验；没收到就先放过，运行时 cropCenter 会截断）
+    if (last_frame_size_.width > 0) {
+      const int64_t cw = effectiveInt("crop_width");
+      const int64_t ch = effectiveInt("crop_height");
+      if (cw > last_frame_size_.width || ch > last_frame_size_.height) {
+        return rejected("crop_" + std::string(cw > last_frame_size_.width ? "width" : "height") +
+                        " 超过图像尺寸 " + std::to_string(last_frame_size_.width) + "x" +
+                        std::to_string(last_frame_size_.height));
+      }
+    }
+    if (effectiveStr("image_topic").empty() && effectiveStr("image_topic_compressed").empty()) {
+      return rejected("image_topic 与 image_topic_compressed 不能同时为空");
+    }
+    {
+      const std::string tune = effectiveStr("tune_port");
+      const std::string mcu = effectiveStr("usart_port");
+      std::string tune_dev = tune;
+      const size_t colon = tune.find(':');
+      if (colon != std::string::npos && (tune.substr(0, colon) == "tcp" || colon == 0)) {
+        tune_dev.clear();
+      }
+      if (!tune_dev.empty() && !mcu.empty() && yq_dart_aim::sameDevicePath(tune_dev, mcu)) {
+        return rejected("tune_port 与 usart_port 不能是同一个设备");
+      }
+    }
+
+    // ---- 3) 应用 ----
+    for (const auto& p : params) {
+      applyParam(p, params);
+    }
     return result;
+  }
+
+  rcl_interfaces::msg::SetParametersResult rejected(const std::string& reason) const {
+    rcl_interfaces::msg::SetParametersResult r;
+    r.successful = false;
+    r.reason = reason;
+    RCLCPP_WARN(this->get_logger(), "拒绝参数变更: %s", reason.c_str());
+    return r;
+  }
+
+  bool validateParam(const ParamMeta& meta, const rclcpp::Parameter& p, std::string* reason) const {
+    const auto t = p.get_type();
+    switch (meta.type) {
+      case ParamType::kInt:
+      case ParamType::kDouble: {
+        double num = 0.0;
+        if (t == rclcpp::ParameterType::PARAMETER_INTEGER) {
+          num = static_cast<double>(paramAsInt(p));
+        } else if (t == rclcpp::ParameterType::PARAMETER_DOUBLE) {
+          num = paramAsDouble(p);
+        } else {
+          *reason = meta.name + std::string(" 应为数值");
+          return false;
+        }
+        if (!yq_dart_aim::paramInRange(meta, num)) {
+          char buf[160];
+          snprintf(buf, sizeof(buf), "%s 超出范围: 允许 %g ~ %g，当前 %g", meta.name, meta.min,
+                   meta.max, num);
+          *reason = buf;
+          return false;
+        }
+        if (std::string(meta.name).rfind("morph_", 0) == 0 &&
+            std::llround(num) % 2 == 0) {
+          *reason = meta.name + std::string(" 必须是奇数（不再静默 ±1）");
+          return false;
+        }
+        if (std::string(meta.name) == "bound_rate" &&
+            yq_dart_aim::baudToConstant(static_cast<int>(std::llround(num))) == 0) {
+          *reason = "bound_rate 不是支持的波特率（9600/19200/38400/57600/115200/230400/460800/921600）";
+          return false;
+        }
+        return true;
+      }
+      case ParamType::kBool:
+        if (t != rclcpp::ParameterType::PARAMETER_BOOL) {
+          *reason = meta.name + std::string(" 应为 bool");
+          return false;
+        }
+        return true;
+      case ParamType::kString: {
+        if (t != rclcpp::ParameterType::PARAMETER_STRING) {
+          *reason = meta.name + std::string(" 应为 string");
+          return false;
+        }
+        if (std::string(meta.name) == "infer_backend") {
+          yq_dart_aim::InferBackend parsed{};
+          if (!yq_dart_aim::parseInferBackendOrAuto(p.as_string(), parsed)) {
+            *reason = "infer_backend 只能是 auto / CPU / BPU / OpenVINO / DNN";
+            return false;
+          }
+        }
+        return true;
+      }
+    }
+    return true;
+  }
+
+  // 应用单个参数。all 是本次批量设置的全部参数：回调期间新值尚未提交，
+  // 需要读到"同批其它参数新值"的地方（串口重配、阈值、图像话题）要从 all 里取。
+  void applyParam(const rclcpp::Parameter& p, const std::vector<rclcpp::Parameter>& all) {
+    const std::string name = p.get_name();
+    auto newInt = [&](const char* n, int64_t fallback) {
+      for (const auto& q : all) {
+        if (q.get_name() == n) {
+          if (q.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) return q.as_int();
+          return static_cast<int64_t>(std::llround(q.as_double()));
+        }
+      }
+      return fallback;
+    };
+    auto newDouble = [&](const char* n, double fallback) {
+      for (const auto& q : all) {
+        if (q.get_name() == n) {
+          if (q.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) return q.as_double();
+          return static_cast<double>(q.as_int());
+        }
+      }
+      return fallback;
+    };
+    auto newStr = [&](const char* n, const std::string& fallback) {
+      for (const auto& q : all) {
+        if (q.get_name() == n) return q.as_string();
+      }
+      return fallback;
+    };
+
+    if (name == "use_serial") {
+      use_serial_.store(p.as_bool());
+      serial_manager_.setEnabled(use_serial_.load());
+      if (use_serial_.load()) serial_manager_.startMonitoring();
+    } else if (name == "bound_rate" || name == "usart_port") {
+      // 重新初始化串口：initialize() 会先关掉所有端口，保证新波特率/新端口真正生效（V-05）
+      const std::string port = newStr("usart_port", getString("usart_port"));
+      const int baud = static_cast<int>(newInt("bound_rate", getInt("bound_rate")));
+      serial_manager_.initialize(port, baud);
+      if (use_serial_.load()) serial_manager_.startMonitoring();
+      RCLCPP_INFO(this->get_logger(), "串口重配: %s @ %d", port.c_str(), baud);
+    } else if (name == "serial_rx_timeout_ms") {
+      serial_manager_.setRxTimeoutMs(static_cast<int>(paramAsInt(p)));
+    } else if (name == "tune_port") {
+      RCLCPP_WARN(this->get_logger(), "tune_port 运行期修改需重启节点才生效");
+    } else if (name == "image_topic" || name == "image_topic_compressed") {
+      // V-06：两个话题参数都触发重订阅（值从 all 里取，见上面的说明）
+      createImageSubscription(newStr("image_topic", getString("image_topic")),
+                              newStr("image_topic_compressed", getString("image_topic_compressed")));
+    } else if (name == "crop_width") {
+      image_params_.crop_width = static_cast<int>(paramAsInt(p));
+    } else if (name == "crop_height") {
+      image_params_.crop_height = static_cast<int>(paramAsInt(p));
+    } else if (name == "h_min") {
+      image_params_.h_min = static_cast<int>(paramAsInt(p));
+    } else if (name == "s_min") {
+      image_params_.s_min = static_cast<int>(paramAsInt(p));
+    } else if (name == "v_min") {
+      image_params_.v_min = static_cast<int>(paramAsInt(p));
+    } else if (name == "h_max") {
+      image_params_.h_max = static_cast<int>(paramAsInt(p));
+    } else if (name == "s_max") {
+      image_params_.s_max = static_cast<int>(paramAsInt(p));
+    } else if (name == "v_max") {
+      image_params_.v_max = static_cast<int>(paramAsInt(p));
+    } else if (name == "min_area") {
+      detect_params_.min_area = paramAsDouble(p);
+    } else if (name == "max_area") {
+      detect_params_.max_area = paramAsDouble(p);
+    } else if (name == "offset_y") {
+      calc_params_.offset_y = paramAsDouble(p);
+    } else if (name == "publish_debug_image") {
+      publish_debug_image_.store(p.as_bool());
+    } else if (name == "debug_max_fps") {
+      debug_max_fps_ = std::max(1, static_cast<int>(paramAsInt(p)));
+      RCLCPP_INFO(this->get_logger(), "调试图限速: %d fps", debug_max_fps_);
+    } else if (name == "publish_compressed_mask") {
+      publish_compressed_mask_.store(p.as_bool());
+    } else if (name == "enable_record") {
+      if (p.as_bool()) {
+        setupRecordTopics();
+      } else {
+        teardownRecordTopics();
+      }
+    } else if (name == "p_err") {
+      calc_params_.p_err = paramAsDouble(p);
+      RCLCPP_INFO(this->get_logger(), "p_err updated: %f", calc_params_.p_err);
+    } else if (name == "morph_kernel_size") {
+      image_params_.morph_kernel_size = static_cast<int>(paramAsInt(p));
+    } else if (name == "morph_dilate_kernel_size") {
+      image_params_.morph_dilate_kernel_size = static_cast<int>(paramAsInt(p));
+    } else if (name == "use_model") {
+      use_model_.store(p.as_bool());
+      sg_filter_x_.reset();  // 切换模式时重置滤波器
+      last_result_seq_ = 0;
+      if (use_model_.load()) {
+        tryEnableModel();
+      } else {
+        model_detector_.unloadModel();
+      }
+      RCLCPP_INFO(this->get_logger(), "当前模式: %s", use_model_.load() ? "模型" : "HSV");
+    } else if (name == "infer_backend" || name == "model_path" || name == "model_path_cpu" ||
+               name == "model_path_bpu" || name == "model_input_width" ||
+               name == "model_input_height" || name == "ort_threads") {
+      scheduleModelReload(name.c_str());
+    } else if (name == "conf_threshold" || name == "model_nms_threshold") {
+      // V-09：阈值只影响 decode()，不重载模型
+      const float conf = static_cast<float>(newDouble("conf_threshold", getDouble("conf_threshold")));
+      const float nms = static_cast<float>(newDouble("model_nms_threshold", getDouble("model_nms_threshold")));
+      model_detector_.setDecodeParams(conf, nms);
+      RCLCPP_INFO(this->get_logger(), "解码阈值更新: conf=%.2f nms=%.2f", conf, nms);
+    } else if (name == "model_default_target") {
+      model_default_target_ = clampTargetId(static_cast<int>(paramAsInt(p)));
+      RCLCPP_INFO(this->get_logger(),
+                  "无串口提示时的兜底目标: %d (0=不瞄准, 1=前哨站, 2=基地)", model_default_target_);
+    } else if (name == "model_result_max_age_ms") {
+      model_detector_.setMaxResultAgeMs(
+          effectiveMaxResultAgeMs(static_cast<int>(paramAsInt(p))));
+    }
+
+    if (name.rfind("offset_", 0) == 0) {
+      int t = 0, d = 0;
+      if (sscanf(name.c_str(), "offset_%d_%d", &t, &d) == 2 && t >= 0 && t < 3 && d >= 0 && d < 4) {
+        offset_lookup_[static_cast<size_t>(t)][static_cast<size_t>(d)] = paramAsDouble(p);
+        RCLCPP_INFO(this->get_logger(), "offset_%d_%d updated: %.2f", t, d, paramAsDouble(p));
+      }
+    }
   }
 
   // ==================== 录制转发话题 ====================
@@ -935,19 +1336,19 @@ private:
   void setupRecordTopics() {
     if (debug_record_image_pub_) return;  // 已创建
     debug_record_mask_pub_ = this->create_publisher<sensor_msgs::msg::CompressedImage>(
-      "/debug_record/mask_compressed", 10);
+        "/debug_record/mask_compressed", 10);
     debug_record_image_pub_ = this->create_publisher<sensor_msgs::msg::CompressedImage>(
-      "/debug_record/image_compressed", 10);
+        "/debug_record/image_compressed", 10);
     debug_record_mask_sub_ = this->create_subscription<sensor_msgs::msg::CompressedImage>(
-      "/dart_debug/mask_compressed", 10,
-      [this](const sensor_msgs::msg::CompressedImage::SharedPtr msg) {
-        if (debug_record_mask_pub_) debug_record_mask_pub_->publish(*msg);
-      });
+        "/dart_debug/mask_compressed", 10,
+        [this](const sensor_msgs::msg::CompressedImage::SharedPtr msg) {
+          if (debug_record_mask_pub_) debug_record_mask_pub_->publish(*msg);
+        });
     debug_record_image_sub_ = this->create_subscription<sensor_msgs::msg::CompressedImage>(
-      "/dart_debug/image_compressed", 10,
-      [this](const sensor_msgs::msg::CompressedImage::SharedPtr msg) {
-        if (debug_record_image_pub_) debug_record_image_pub_->publish(*msg);
-      });
+        "/dart_debug/image_compressed", 10,
+        [this](const sensor_msgs::msg::CompressedImage::SharedPtr msg) {
+          if (debug_record_image_pub_) debug_record_image_pub_->publish(*msg);
+        });
     RCLCPP_INFO(this->get_logger(), "录制话题已开启 (/debug_record/*)");
   }
 
@@ -960,35 +1361,38 @@ private:
     RCLCPP_INFO(this->get_logger(), "录制话题已关闭 (/debug_record/*)");
   }
 
-// ==================== 图像订阅 ====================
-    void createImageSubscription(const std::string &topic) {
-        image_sub_.reset();
-        image_compressed_sub_.reset();
-        // QoS 必须和发布端匹配，否则一帧都收不到（而且是静默的，没有任何报错）。
-        // hik_camera 侧 use_sensor_data_qos=true 时发布端是 BEST_EFFORT；
-        // 而 create_subscription(topic, 10, ...) 默认是 RELIABLE，
-        // RELIABLE 订阅端与 BEST_EFFORT 发布端不兼容 -> 图像话题永远不通。
-        // 这里统一用 SensorDataQoS（KEEP_LAST + BEST_EFFORT），与 image_transport 的
-        // 默认图像管线一致，且能同时兼容发布端的两种设置。
-        // 深度取 1：图像来得比处理快时宁可丢旧的也不要堆积，积压只会让瞄准变迟钝。
-        rclcpp::QoS qos(rclcpp::SensorDataQoS().keep_last(1));
-        // 优先用相机端直出的 JPEG：1280x720 raw 每帧 2.76MB，Fast DDS 实测
-        // 只能送出 2~6fps；JPEG 约 100KB，可以跟满相机帧率。
-        const std::string compressed_topic =
-            this->get_parameter("image_topic_compressed").as_string();
-        if (!compressed_topic.empty()) {
-            image_compressed_sub_ =
-                this->create_subscription<sensor_msgs::msg::CompressedImage>(
-                    compressed_topic, qos,
-                    std::bind(&DartAimNode::imageCallbackCompressed, this, _1));
-            RCLCPP_INFO(this->get_logger(), "图像源: %s (JPEG)", compressed_topic.c_str());
-        } else {
-            image_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
-                topic, qos, std::bind(&DartAimNode::imageCallback, this, _1)
-            );
-            RCLCPP_INFO(this->get_logger(), "图像源: %s (raw)", topic.c_str());
-        }
+  // ==================== 图像订阅 ====================
+  // 显式传入两个话题名：在参数回调里调用时 get_parameter 读到的还是旧值（见 applyParam）
+  void createImageSubscription(const std::string& raw_topic, const std::string& compressed_topic) {
+    image_sub_.reset();
+    image_compressed_sub_.reset();
+    // QoS 必须和发布端匹配，否则一帧都收不到（而且是静默的，没有任何报错）。
+    // hik_camera 侧 use_sensor_data_qos=true 时发布端是 BEST_EFFORT；
+    // 而 create_subscription(topic, 10, ...) 默认是 RELIABLE，
+    // RELIABLE 订阅端与 BEST_EFFORT 发布端不兼容 -> 图像话题永远不通。
+    // 这里统一用 SensorDataQoS（KEEP_LAST + BEST_EFFORT），与 image_transport 的
+    // 默认图像管线一致，且能同时兼容发布端的两种设置。
+    // 深度取 1：图像来得比处理快时宁可丢旧的也不要堆积，积压只会让瞄准变迟钝。
+    rclcpp::QoS qos(rclcpp::SensorDataQoS().keep_last(1));
+    // 优先用相机端直出的 JPEG：1280x720 raw 每帧 2.76MB，Fast DDS 实测
+    // 只能送出 2~6fps；JPEG 约 100KB，可以跟满相机帧率。
+    if (!compressed_topic.empty()) {
+      image_compressed_sub_ =
+          this->create_subscription<sensor_msgs::msg::CompressedImage>(
+              compressed_topic, qos,
+              std::bind(&DartAimNode::imageCallbackCompressed, this, std::placeholders::_1));
+      RCLCPP_INFO(this->get_logger(), "图像源: %s (JPEG)", compressed_topic.c_str());
+      if (image_compressed_sub_ && raw_topic != "/image_raw") {
+        RCLCPP_WARN(this->get_logger(),
+                    "image_topic_compressed 非空，image_topic(%s) 被忽略；要切 raw 请把前者置空",
+                    raw_topic.c_str());
+      }
+    } else {
+      image_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
+          raw_topic, qos, std::bind(&DartAimNode::imageCallback, this, std::placeholders::_1));
+      RCLCPP_INFO(this->get_logger(), "图像源: %s (raw)", raw_topic.c_str());
     }
+  }
 
   // ==================== 图像回调（核心处理流程） ====================
   void imageCallback(const sensor_msgs::msg::Image::SharedPtr msg) {
@@ -1002,28 +1406,41 @@ private:
   void imageCallbackCompressed(const sensor_msgs::msg::CompressedImage::SharedPtr msg) {
     cv::Mat image = cv::imdecode(msg->data, cv::IMREAD_COLOR);
     if (image.empty()) {
-      static rclcpp::Clock steady_clock(RCL_STEADY_TIME);
-      RCLCPP_WARN_THROTTLE(this->get_logger(), steady_clock, 2000, "JPEG 解码失败，丢帧");
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "JPEG 解码失败，丢帧");
       return;
     }
     processImage(image, msg->header);
   }
 
   void processImage(const cv::Mat& image, const std_msgs::msg::Header& header) {
-    const rclcpp::Time now = header.stamp;
+    const auto t_start = std::chrono::steady_clock::now();
+    last_frame_size_ = image.size();
 
-    // 裁剪中心区域（ROI 视图，零拷贝）
+    // ── 1) 先读串口（V-34：本帧的偏移/目标选择要用最新的目标提示，不能用上一帧的）──
+    // 目标提示与 use_serial_ 解耦：即使关闭了串口调试话题，也要用下位机的目标提示；
+    // 从未收到过有效包、或 MCU 超过 SERIAL_STALE_MS 没发包时 hasValidData()=false，
+    // 此时模型模式走兜底目标，HSV 模式不瞄准（见 selectTarget）
+    int rx_target = 0;
+    int rx_dart = 0;
+    float rx_angle = 0.0f;
+    serial_manager_.getReceivedData(rx_target, rx_dart, rx_angle);
+    const bool serial_hint = serial_manager_.hasValidData();
+    if (serial_hint) {
+      current_target_ = rx_target;
+      current_dart_id_ = rx_dart;
+    }
+    const bool model_mode = use_model_.load() && model_detector_.isReady();
+    // 本帧"打哪个"：有串口提示听下位机的；没有则模型模式用兜底目标，HSV 模式不瞄准
+    const int aim_hint = serial_hint ? current_target_ : (model_mode ? model_default_target_ : 0);
+
+    // ── 2) 裁剪中心区域（ROI 视图，零拷贝）──
     cv::Mat cropped = image_processor_.cropCenter(
         image, image_params_.crop_width, image_params_.crop_height);
+    const int cx = cropped.cols / 2;
+    const int cy = cropped.rows / 2;
+    coord_calculator_.updateOffset(offset_lookup_, aim_hint, current_dart_id_);
 
-    // 图像中心（按裁剪区域尺寸算，两种模式一致）
-    int cx = cropped.cols / 2;
-    int cy = cropped.rows / 2;
-
-    // 更新偏移
-    coord_calculator_.updateOffset(offset_lookup_, current_target_, current_dart_id_);
-
-    // ==================== 目标检测（HSV / 模型 切换） ====================
+    // ── 3) 目标检测（HSV / 模型 切换）──
     // 两种模式的预处理完全独立：模型模式只把裁剪图交给模型自己处理，
     // 不再做 HSV 阈值/灰度那套传统 CV 预处理（结果也用不上）
     std::vector<yq_dart_aim::TargetInfo> targets;
@@ -1031,24 +1448,13 @@ private:
 
     // 调试图限速**每帧只能判一次**：debugDue() 会推进 last_debug_time_，
     // 在同一帧里判两次的话第二次必然是 false，会导致调试图永远发不出去。
-    const bool debug_this_frame = publish_debug_image_ && debugDue(now);
+    const bool debug_this_frame = publish_debug_image_.load() && debugDue();
 
-    // 调试图底图：模型模式下先 clone 一次并画好检测框，
-    // 后面的十字/目标点直接叠加在同一张上，避免每帧 clone 两次、编码两次。
     cv::Mat debug_base;
-
-    if (use_model_ && model_detector_.isReady()) {
-      // 模型模式：异步提交裁剪图，获取最新结果
+    if (model_mode) {
+      // 模型模式：异步提交裁剪图（上一帧未消费时 submit 内部直接跳过），取最新结果
       model_detector_.submit(cropped);
       targets = model_detector_.getResults();
-
-      // 模型检测可视化（提交给调试线程）
-      //
-      // 注意：这里不能直接调 publishModelDebugImage。JPEG 编码 1280x720 实测
-      // 约 20ms/帧，放在图像回调里同步做，等于每帧白烧 20ms CPU：
-      // 相机 113fps 时需要 2.2 秒算力/秒（占 2.2 个核），物理上根本跑不满，
-      // 回调被拖住还会连带拖慢瞄准。所以和普通调试图一样丢给调试线程去做，
-      // 并且调试线程再限一次速率（见 debugPublishLoop）。
       if (debug_this_frame) {
         debug_base = cropped.clone();
         drawModelDetections(debug_base, targets);
@@ -1061,16 +1467,12 @@ private:
       targets = target_detector_.detect(mask, gray, detect_params_);
     }
 
-    // ==================== 目标选择 ====================
+    // ── 4) 目标选择 ──
     // 下位机的 enemy 字段指定打哪个目标：1=前哨站(s0_o6)、2=基地(s1_o7)、0=无目标
     // 模型类别 id 与 enemy 不是同一个编号体系，必须查表映射，不能直接比
-    // 下位机没给过任何有效包时（串口没接/没上电/被禁用），用兜底目标，
-    // 否则模型模式会因为拿不到 enemy 而永远不瞄准
     cv::Point2f target(-1, -1);
-    if (use_model_ && model_detector_.isReady()) {
-      const bool serial_has_hint = serial_manager_.hasValidData();
-      const int want_target = serial_has_hint ? current_target_ : model_default_target_;
-      const int want_class = yq_dart_aim::ModelDetector::classIdForTarget(want_target);
+    if (model_mode) {
+      const int want_class = yq_dart_aim::ModelDetector::classIdForTarget(aim_hint);
       if (want_class >= 0) {
         const uint64_t seq = model_detector_.resultSeq();
         for (const auto& t : targets) {
@@ -1091,34 +1493,44 @@ private:
         last_result_seq_ = 0;
       }
     } else {
-      target = target_detector_.selectTarget(targets, current_target_);
+      target = target_detector_.selectTarget(targets, aim_hint);
     }
 
     // 坐标计算：瞄准中心 = 图像中心 + 偏移补偿
     // （全流程只有这一处施加偏移，CoordinateCalculator::calculate() 内部不再叠加）
-    cv::Point center_img(cx + static_cast<int>(coord_calculator_.getCurrentOffsetX()),
-                         cy + static_cast<int>(calc_params_.offset_y));
+    const cv::Point center_img(cx + static_cast<int>(coord_calculator_.getCurrentOffsetX()),
+                               cy + static_cast<int>(calc_params_.offset_y));
 
+    // ── 5) 瞄准判定（V-15：按时间而不是按帧数，换帧率不改变时间语义）──
     if (target.x >= 0) {
       auto aim_result = coord_calculator_.calculate(target, center_img, calc_params_);
 
-      if (std::abs(aim_result.err_x) < yq_dart_aim::defaults::AIM_THRESHOLD) {
-        if (aim_counter_ < 5) aim_counter_++;
+      if (std::abs(aim_result.err_x) < yq_dart_aim::AIM_THRESHOLD) {
+        if (!aim_steady_active_) {
+          aim_steady_active_ = true;
+          aim_steady_since_ = t_start;
+        }
       } else {
-        aim_counter_ = 0;
+        aim_steady_active_ = false;
       }
-      bool aimed = (aim_counter_ >= 5);
-      float aim_info = aimed ? 1.0f : 0.0f;
+      const auto steady_ms = aim_steady_active_
+                                 ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       t_start - aim_steady_since_).count()
+                                 : 0;
+      const bool aimed = aim_steady_active_ && steady_ms >= yq_dart_aim::AIM_STEADY_MS;
+      const float aim_info = aimed ? 1.0f : 0.0f;
 
       float send_err;
-      if (aimed && std::abs(aim_result.err_x) < yq_dart_aim::defaults::AIM_DEAD_ZONE) {
+      if (aimed && std::abs(aim_result.err_x) < yq_dart_aim::AIM_DEAD_ZONE) {
         send_err = 0.0f;
       } else {
         send_err = static_cast<float>(aim_result.scaled_err_x);
       }
 
       geometry_msgs::msg::Point pt;
-      pt.x = aim_result.scaled_err_x; pt.y = aim_result.scaled_err_y; pt.z = 0;
+      pt.x = aim_result.scaled_err_x;
+      pt.y = aim_result.scaled_err_y;
+      pt.z = 0;
       debug_pub_->publish(pt);
 
       {
@@ -1129,33 +1541,23 @@ private:
 
       serial_manager_.send(send_err, aim_info);
     } else {
-      aim_counter_ = 0;
+      aim_steady_active_ = false;
       serial_manager_.send(0.0f, 0.0f);
       std::lock_guard<std::mutex> sl(status_mutex_);
       status_err_x_ = 0.0;
       status_aiming_ = false;
     }
 
-    // 转发串口调试数据
-    // 目标状态与 use_serial_ 解耦：即使不发布调试话题，也要用下位机的目标提示；
-    // 从未收到过有效包时 current_target_ 保持 0，模型模式走兜底目标
-    int target_val = current_target_;
-    int dart_id = current_dart_id_;
-    float encoder_angle = 0.0f;
-    serial_manager_.getReceivedData(target_val, dart_id, encoder_angle);
-    if (serial_manager_.hasValidData()) {
-      current_target_ = target_val;
-      current_dart_id_ = dart_id;
-    }
-
-    if (use_serial_) {
+    // ── 6) 串口调试话题 ──
+    if (use_serial_.load()) {
       std_msgs::msg::Float32MultiArray serial_msg;
+      // 保持 3 个元素（target, dart, encoder），下游 Foxglove 布局/tune.py 按此解析；
+      // "是否在 500ms 内收到过包"看 STATUS 的 serial_connected
       serial_msg.data = {static_cast<float>(current_target_),
-                         static_cast<float>(current_dart_id_),
-                         encoder_angle};
+                         static_cast<float>(current_dart_id_), rx_angle};
       serial_pub_->publish(serial_msg);
 
-      std::string hex = serial_manager_.getLastRxHex();
+      const std::string hex = serial_manager_.getLastRxHex();
       if (!hex.empty()) {
         std_msgs::msg::String debug_msg;
         debug_msg.data = hex;
@@ -1163,13 +1565,12 @@ private:
       }
     }
 
-    // 提交调试图像到调试线程（非阻塞）
-    // 限速：只是给人看的可视化，不需要跟满相机帧率。相机能到 134fps，
-    // 每帧都 clone + JPEG 编码纯属浪费（clone 2.7MB + 编码约 20ms）。
+    // ── 7) 调试图（交给调试线程编码发布，不占图像回调）──
     if (debug_this_frame) {
       // 模型模式下 debug_base 已经画好检测框；HSV 模式为空，clone 原图
       cv::Mat debug_vis = debug_base.empty() ? cropped.clone() : std::move(debug_base);
       // 画调试图标注（十字瞄准线 + 目标点）
+      cv::drawMarker(debug_vis, center_img, cv::Scalar(255, 0, 0), cv::MARKER_CROSS, 20, 2);
       if (target.x >= 0) {
         cv::circle(debug_vis, center_img, 6, cv::Scalar(255, 0, 0), 2);
         cv::circle(debug_vis, target, 4, cv::Scalar(0, 255, 0), -1);
@@ -1180,6 +1581,16 @@ private:
       debug_header_ = header;
       new_debug_frame_.store(true);
     }
+
+    // ── 8) 帧率统计（给 STATUS）──
+    ++frame_count_;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             t_start - fps_window_start_).count();
+    if (elapsed >= 1000) {
+      measured_fps_ = static_cast<double>(frame_count_) * 1000.0 / static_cast<double>(elapsed);
+      frame_count_ = 0;
+      fps_window_start_ = t_start;
+    }
   }
 
   // 调试图限速：最多 debug_max_fps_ 帧/秒
@@ -1188,7 +1599,7 @@ private:
   // 主回调本身会丢帧（相机 58fps、处理 27fps），相邻帧的相机时间戳
   // 可能 17ms / 34ms 交替；用 header.stamp 配合 33ms 周期会把大量帧误判掉
   // （实测限速 30fps 只发出 11fps）。单调时钟按真实经过时间判，行为稳定。
-  bool debugDue(const rclcpp::Time& /*now*/) {
+  bool debugDue() {
     const double period = 1.0 / static_cast<double>(std::max(1, debug_max_fps_));
     const double t = std::chrono::duration<double>(
                          std::chrono::steady_clock::now().time_since_epoch())
@@ -1214,11 +1625,10 @@ private:
     return small;
   }
 
-  // ==================== 调试图像发布 ====================
+  // ==================== 调试图像发布（调试线程）====================
   void publishDebugImages(const cv::Mat& img, const cv::Mat& mask,
                           const std_msgs::msg::Header& header) {
     try {
-      // 压缩图像（是否发布由 publish_debug_image 在回调侧统一控制）
       if (!img.empty()) {
         try {
           std::vector<unsigned char> buf;
@@ -1231,17 +1641,17 @@ private:
             compressed_image_pub_->publish(comp_msg);
             // 模型模式下 /model_debug 与 /dart_debug 是同一张图（框+十字都在上面），
             // 复用同一份 JPEG 编码，避免每帧编码两次。
-            if (use_model_ && model_debug_compressed_pub_) {
+            if (use_model_.load() && model_debug_compressed_pub_) {
               model_debug_compressed_pub_->publish(comp_msg);
             }
           }
-        } catch (const std::exception &e) {
+        } catch (const std::exception& e) {
           RCLCPP_WARN(this->get_logger(), "failed publish compressed image: %s", e.what());
         }
       }
 
       // 压缩 mask（模型模式下没有 mask，跳过）
-      if (publish_compressed_mask_ && !mask.empty()) {
+      if (publish_compressed_mask_.load() && !mask.empty()) {
         try {
           std::vector<unsigned char> mbuf;
           if (cv::imencode(".png", shrinkForDebug(mask), mbuf)) {
@@ -1251,31 +1661,12 @@ private:
             mcomp.data.assign(mbuf.begin(), mbuf.end());
             compressed_mask_pub_->publish(mcomp);
           }
-        } catch (const std::exception &e) {
+        } catch (const std::exception& e) {
           RCLCPP_WARN(this->get_logger(), "failed publish compressed mask: %s", e.what());
         }
       }
-    } catch (const std::exception &e) {
+    } catch (const std::exception& e) {
       RCLCPP_WARN(this->get_logger(), "failed publish debug images: %s", e.what());
-    }
-  }
-
-  // ==================== 模型检测可视化发布 ====================
-  void publishModelDebugImage(const cv::Mat& vis, const std_msgs::msg::Header& header) {
-    try {
-      if (!vis.empty()) {
-        std::vector<unsigned char> buf;
-        std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, 80};
-        if (cv::imencode(".jpg", shrinkForDebug(vis), buf, params)) {
-          sensor_msgs::msg::CompressedImage comp_msg;
-          comp_msg.header = header;
-          comp_msg.format = "jpeg";
-          comp_msg.data.assign(buf.begin(), buf.end());
-          model_debug_compressed_pub_->publish(comp_msg);
-        }
-      }
-    } catch (const std::exception &e) {
-      RCLCPP_WARN(this->get_logger(), "failed publish model debug image: %s", e.what());
     }
   }
 
@@ -1287,25 +1678,26 @@ private:
       }
       if (stop_debug_.load()) break;
 
-      cv::Mat img, mask, model_img;
-      std_msgs::msg::Header header, model_header;
+      cv::Mat img, mask;
+      std_msgs::msg::Header header;
       {
         std::lock_guard<std::mutex> lock(debug_mutex_);
         img = std::move(debug_img_);
         mask = std::move(debug_mask_);
         header = debug_header_;
-        model_img = std::move(debug_model_img_);
-        model_header = debug_model_header_;
         new_debug_frame_.store(false);
       }
       if (!img.empty()) {
         publishDebugImages(img, mask, header);
       }
-      // 模型调试图的 JPEG 编码也放在这里做，不占用图像回调的时间
-      if (!model_img.empty()) {
-        publishModelDebugImage(model_img, model_header);
-      }
     }
+  }
+
+  void publishHeartbeat() {
+    std_msgs::msg::Header h;
+    h.stamp = this->now();
+    h.frame_id = "dart_aim";
+    heartbeat_pub_->publish(h);
   }
 
   // ==================== 成员变量 ====================
@@ -1325,9 +1717,6 @@ private:
   cv::Mat debug_img_;
   cv::Mat debug_mask_;
   std_msgs::msg::Header debug_header_;
-  // 模型调试图（模型模式用，与 debug_img_ 走同一个限速与编码线程）
-  cv::Mat debug_model_img_;
-  std_msgs::msg::Header debug_model_header_;
   // 调试图限速：相机能到 134fps，但调试图只是给人看的
   int debug_max_fps_ = 10;
   double last_debug_time_ = 0.0;
@@ -1336,14 +1725,14 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::Point>::SharedPtr debug_pub_;
   rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr compressed_image_pub_;
   rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr compressed_mask_pub_;
-  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr image_compressed_sub_;
+  rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr model_debug_compressed_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr serial_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr serial_debug_pub_;
+  rclcpp::Publisher<std_msgs::msg::Header>::SharedPtr heartbeat_pub_;
+  rclcpp::TimerBase::SharedPtr heartbeat_timer_;
+  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr image_compressed_sub_;
   OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
-
-  // 模型检测话题
-  rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr model_debug_compressed_pub_;
 
   // 转发发布/订阅
   rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr debug_record_mask_pub_;
@@ -1351,33 +1740,48 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr debug_record_mask_sub_;
   rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr debug_record_image_sub_;
 
-  // 参数缓存
+  // 参数缓存（只在执行器线程读写，不加锁）
   yq_dart_aim::ImageProcessParams image_params_;
   yq_dart_aim::DetectParams detect_params_;
   yq_dart_aim::CalcParams calc_params_;
-  yq_dart_aim::OffsetLookup offset_lookup_;
+  yq_dart_aim::OffsetLookup offset_lookup_{};
 
   // 状态
   int current_target_ = 0;
   int current_dart_id_ = 0;
-  int aim_counter_ = 0;  // 连续瞄准帧计数
-  bool use_serial_ = true;
-  bool use_model_ = false;
-  bool publish_debug_image_ = true;
-  bool publish_compressed_mask_ = true;
-  bool enable_record_ = false;
-  int model_default_target_ = yq_dart_aim::defaults::MODEL_DEFAULT_TARGET;
+  cv::Size last_frame_size_{};           // 用于 crop 参数组合校验；没收到图前为 0x0
+  bool aim_steady_active_ = false;        // 误差进入 AIM_THRESHOLD 后开始计时
+  std::chrono::steady_clock::time_point aim_steady_since_{};
+
+  // 调试线程会读的开关：必须是原子量（V-17）
+  std::atomic<bool> use_serial_{true};
+  std::atomic<bool> use_model_{false};
+  std::atomic<bool> publish_debug_image_{true};
+  std::atomic<bool> publish_compressed_mask_{true};
+
+  int model_default_target_ = 0;
   yq_dart_aim::InferBackend infer_backend_ = yq_dart_aim::InferBackend::kCpu;
   rclcpp::TimerBase::SharedPtr model_reload_timer_;
   std::string model_reload_reason_;
   uint64_t last_result_seq_ = 0;
   float filtered_x_ = 0.0f;
 
-  // 串口调参
+  // 帧率统计
+  std::chrono::steady_clock::time_point fps_window_start_{std::chrono::steady_clock::now()};
+  int frame_count_ = 0;
+  double measured_fps_ = 0.0;
+
+  // 调参服务
   yq_dart_aim::ParamTuner tuner_;
   rclcpp::TimerBase::SharedPtr tuner_timer_;
   rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedPtr cam_get_client_;
   rclcpp::Client<rcl_interfaces::srv::SetParameters>::SharedPtr cam_set_client_;
+  rclcpp::TimerBase::SharedPtr cam_sync_timer_;
+  std::map<std::string, ParamValue> cam_cache_;   // 1Hz 异步刷新，只在执行器线程读写
+  bool cam_cache_logged_ = false;                 // 相机参数第一次拉到后补打一次日志
+  std::atomic<bool> remote_pending_{false};       // 有在途的相机 SET 请求
+  std::string remote_pending_name_;               // 在途请求的参数名（超时应答用；执行器线程读写）
+  std::chrono::steady_clock::time_point remote_sent_at_{};
 
   // 给 STATUS 用的运行状态快照
   std::mutex status_mutex_;
@@ -1385,12 +1789,15 @@ private:
   bool status_aiming_ = false;
 };
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
   rclcpp::NodeOptions options;
+  // 自动声明 yaml 里出现的键：好处是能在启动时把"注册表里没有的键"点名告警出来
+  // （auditDeclaredParameters），坏处是类型由 yaml 字面量决定 —— getInt/getDouble 已容错
   options.automatically_declare_parameters_from_overrides(true);
   auto node = std::make_shared<DartAimNode>(options);
   rclcpp::spin(node);
+  node.reset();  // 先析构节点（停线程、关串口），再 shutdown，避免 "destroying node after shutdown" 警告
   rclcpp::shutdown();
   return 0;
 }

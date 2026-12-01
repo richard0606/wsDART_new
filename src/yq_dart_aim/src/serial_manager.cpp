@@ -15,10 +15,6 @@
 
 namespace yq_dart_aim {
 
-namespace {
-// 两个路径是否指向同一个设备。宁可误判成"是"（少开一个口）也不要误判成"不是"
-// （把调参口当下位机口用，往里写二进制协议）。
-// 比较顺序：字面相同 -> realpath 相同 -> 软链接目标 -> base 名相同。
 bool sameDevicePath(const std::string& a, const std::string& b) {
     if (a.empty() || b.empty()) return false;
     if (a == b) return true;
@@ -48,9 +44,10 @@ bool sameDevicePath(const std::string& a, const std::string& b) {
     if (!okb && linkTarget(b, &target) && base(target) == base(a)) return true;
     return false;
 }
-}  // namespace
 
-static speed_t baudToSpeed(int baud) {
+namespace {
+
+speed_t baudToSpeed(int baud) {
     switch (baud) {
         case 0: return B0;
         case 9600: return B9600;
@@ -65,6 +62,12 @@ static speed_t baudToSpeed(int baud) {
 #ifdef B230400
         case 230400: return B230400;
 #endif
+#ifdef B460800
+        case 460800: return B460800;
+#endif
+#ifdef B921600
+        case 921600: return B921600;
+#endif
         default:
 #ifdef B115200
             return B115200;
@@ -73,6 +76,8 @@ static speed_t baudToSpeed(int baud) {
 #endif
     }
 }
+
+}  // namespace
 
 SerialManager::SerialManager() = default;
 
@@ -89,31 +94,28 @@ void SerialManager::log(LogLevel level, const std::string& message) {
 SerialManager::~SerialManager() {
     stopMonitoring();
     std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& kv : serial_ports_) {
-        if (kv.second.fd >= 0) {
-            close(kv.second.fd);
-            kv.second.fd = -1;
-        }
-    }
+    closeAllLocked();
     serial_ports_.clear();
 }
 
 void SerialManager::initialize(const std::string& port, int baud_rate) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closeAllLocked();
+    }
     configured_port_ = port;
     baud_rate_ = baud_rate;
+}
+
+void SerialManager::setRxTimeoutMs(int ms) {
+    rx_timeout_ms_ = std::max(100, ms);
 }
 
 void SerialManager::setEnabled(bool enabled) {
     enabled_.store(enabled);
     if (!enabled) {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& kv : serial_ports_) {
-            if (kv.second.fd >= 0) {
-                close(kv.second.fd);
-                kv.second.fd = -1;
-                kv.second.active = false;
-            }
-        }
+        closeAllLocked();
     }
 }
 
@@ -127,7 +129,7 @@ void SerialManager::setExcludedPort(const std::string& path) {
 }
 
 void SerialManager::startMonitoring() {
-    if (monitor_thread_.joinable() || read_thread_.joinable()) return;
+    if (monitor_thread_.joinable() || read_thread_.joinable() || tx_thread_.joinable()) return;
 
     stop_.store(false);
 
@@ -137,34 +139,46 @@ void SerialManager::startMonitoring() {
         openPort(configured_port_);
     }
 
-    // 串口监控线程（超时检测 + 自动重连）
+    // 串口监控线程（超时告警 + 自动重连）
     monitor_thread_ = std::thread([this]() {
+        bool timeout_warned = false;
         while (!stop_.load()) {
             if (enabled_.load()) {
                 auto now = std::chrono::steady_clock::now();
-                bool has_active_port = false;
+                bool has_open_port = false;
+                bool any_timed_out = false;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     for (auto& kv : serial_ports_) {
-                        if (kv.second.fd >= 0) {
-                            has_active_port = true;
-                            auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                                now - kv.second.last_rx_time).count();
-                            if (elapsed > SERIAL_RX_TIMEOUT.count()) {
-                                close(kv.second.fd);
-                                kv.second.fd = -1;
-                                kv.second.active = false;
-                                has_active_port = false;
-                            }
-                        }
+                        if (kv.second.fd < 0) continue;
+                        has_open_port = true;
+                        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now - kv.second.last_rx_time).count();
+                        // 超时只告警、不关端口：低频下位机（只在状态变化时发包）不该被反复
+                        // close/open + tcflush 丢数据。真正的设备拔出由读线程按 EIO/ENODEV 处理。
+                        if (elapsed > rx_timeout_ms_) any_timed_out = true;
                     }
                 }
-                if (!has_active_port) {
-                    auto available = scanAvailableACMPorts();
-                    if (!available.empty()) {
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        for (const auto& port_path : available) {
-                            if (openPort(port_path)) break;
+                if (any_timed_out && !timeout_warned) {
+                    log(LogLevel::WARN, "串口超过 " + std::to_string(rx_timeout_ms_) +
+                                        "ms 没有收到下位机数据（检查 MCU 是否上电/接线）");
+                    timeout_warned = true;
+                } else if (!any_timed_out) {
+                    timeout_warned = false;
+                }
+                if (!has_open_port) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    // 先按配置的端口重开（usart_port 可能是 /dev/ttyS1 这类不在 ACM 扫描里的口；
+                    // 以前只扫 ttyACM*，改端口/波特率后 initialize() 关了口就再也开不回来），
+                    // 失败再按 /dev/ttyACM* 自动扫描（排除调参口，见 openPort）
+                    if (!configured_port_.empty() && openPort(configured_port_)) {
+                        log(LogLevel::INFO, "串口已连接: " + configured_port_);
+                    } else {
+                        for (const auto& port_path : scanAvailableACMPorts()) {
+                            if (openPort(port_path)) {
+                                log(LogLevel::INFO, "串口已连接: " + port_path);
+                                break;
+                            }
                         }
                     }
                 }
@@ -185,20 +199,29 @@ void SerialManager::startMonitoring() {
                     if (port.fd < 0) continue;
                     // 先探测可读性再读：VMIN=1/VTIME=10 时 VTIME 只在收到首字节后才开始计时，
                     // 对端静默时 read() 会无限期阻塞，而这里持着 mutex_，
-                    // 会导致 send()/getReceivedData()/超时重连线程全部卡死
+                    // 会导致 send()/getReceivedData()/超时线程全部卡死
                     struct pollfd pfd{};
                     pfd.fd = port.fd;
                     pfd.events = POLLIN;
-                    if (poll(&pfd, 1, 0) <= 0) continue;
+                    const int pr = poll(&pfd, 1, 0);
+                    if (pr < 0) {
+                        to_close.push_back(kv.first);
+                        continue;
+                    }
+                    if (pr == 0) continue;
+                    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                        // 设备被拔出（USB-Serial 拔线常见 POLLHUP）：关掉让监控线程重扫
+                        to_close.push_back(kv.first);
+                        continue;
+                    }
                     if (!(pfd.revents & POLLIN)) continue;
                     // poll 已确认有数据，read 不会阻塞
-                    ssize_t n = read(port.fd, buf, sizeof(buf));
+                    const ssize_t n = read(port.fd, buf, sizeof(buf));
                     if (n > 0) {
                         // 记录 hex 串用于调试（每字节 3 字符 "XX "，末尾需留 NUL）
                         char hex_str[3 * 256 + 1];
-                        const int hex_cap = static_cast<int>(sizeof(hex_str)) - 1;
                         int offset = 0;
-                        for (ssize_t i = 0; i < n && i < 256 && offset + 3 <= hex_cap; i++) {
+                        for (ssize_t i = 0; i < n && i < 256; ++i) {
                             offset += snprintf(hex_str + offset, sizeof(hex_str) - offset, "%02X ", buf[i]);
                         }
                         hex_str[offset] = '\0';
@@ -207,7 +230,19 @@ void SerialManager::startMonitoring() {
                         for (ssize_t i = 0; i < n; i++) {
                             port.rx_buffer.push_back(buf[i]);
                         }
-                        parseData(port, kv.first);
+                        const auto st = serial_protocol::parseVisionStream(
+                            port.rx_buffer, current_target_, current_dart_id_, current_encoder_angle_);
+                        if (st.packets > 0) {
+                            ever_received_ = true;
+                            last_packet_time_ = std::chrono::steady_clock::now();
+                        }
+                        if (st.bad_checksum > 0 || st.bad_tail > 0 || st.out_of_range > 0) {
+                            char msg[192];
+                            snprintf(msg, sizeof(msg),
+                                     "串口 %s: 校验错 %d 尾错 %d 越界 %d（已重同步/丢弃）",
+                                     kv.first.c_str(), st.bad_checksum, st.bad_tail, st.out_of_range);
+                            log(LogLevel::WARN, msg);
+                        }
                         port.last_rx_time = std::chrono::steady_clock::now();
                     } else if (n < 0) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -218,76 +253,77 @@ void SerialManager::startMonitoring() {
                 }
             }
             for (const auto& path : to_close) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                auto it = serial_ports_.find(path);
-                if (it != serial_ports_.end()) {
-                    if (it->second.fd >= 0) close(it->second.fd);
-                    it->second.fd = -1;
-                    it->second.active = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    closePortLocked(path);
                 }
+                log(LogLevel::WARN, "串口已断开: " + path + "（1s 后自动重扫）");
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     });
+
+    // 发送线程：把 send() 放进来的最新帧写到所有端口（非阻塞，不占执行器线程）
+    tx_thread_ = std::thread([this]() { txThread(); });
+}
+
+void SerialManager::txThread() {
+    while (!stop_.load()) {
+        uint64_t seq = 0;
+        std::array<uint8_t, serial_protocol::kTxFrameLen> frame{};
+        {
+            std::lock_guard<std::mutex> lock(tx_mutex_);
+            if (tx_seq_ != tx_done_seq_) {
+                seq = tx_seq_;
+                frame = tx_frame_;
+            }
+        }
+        if (seq == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+
+        if (enabled_.load()) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto& kv : serial_ports_) {
+                if (kv.second.fd < 0) continue;
+                size_t written = 0;
+                while (written < frame.size()) {
+                    const ssize_t w = write(kv.second.fd, frame.data() + written, frame.size() - written);
+                    if (w > 0) {
+                        written += static_cast<size_t>(w);
+                        continue;
+                    }
+                    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        // 内核发送缓冲满：下一帧马上就来，丢掉这一帧的剩余部分即可
+                        log(LogLevel::DEBUG, "uart tx busy on " + kv.first + ", frame dropped");
+                    } else {
+                        log(LogLevel::DEBUG, "uart write failed on " + kv.first);
+                    }
+                    break;
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lock(tx_mutex_);
+        tx_done_seq_ = seq;
+    }
 }
 
 void SerialManager::stopMonitoring() {
     stop_.store(true);
     if (monitor_thread_.joinable()) monitor_thread_.join();
     if (read_thread_.joinable()) read_thread_.join();
+    if (tx_thread_.joinable()) tx_thread_.join();
+    std::lock_guard<std::mutex> lock(mutex_);
+    closeAllLocked();
 }
 
 void SerialManager::send(float err_pix, float aim_information) {
     if (!enabled_.load()) return;
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    DartAimPacket pkt{};
-    pkt.err_of_pix = err_pix;
-    pkt.keep_1 = 0.0f;
-    pkt.aim_information = aim_information;
-    pkt.keep_3 = 0.0f;
-
-    unsigned char head = SERIAL_HEADER;
-    unsigned char tail = SERIAL_TAIL;
-    const unsigned char* payload = reinterpret_cast<const unsigned char*>(&pkt);
-    size_t payload_size = sizeof(pkt);
-
-    // 计算校验和
-    uint8_t checksum = 0;
-    for (size_t i = 0; i < payload_size; ++i) {
-        checksum = static_cast<uint8_t>(checksum + payload[i]);
-    }
-
-    for (auto& kv : serial_ports_) {
-        if (kv.second.fd < 0) continue;
-
-        ssize_t w = write(kv.second.fd, &head, 1);
-        if (w != 1) {
-            log(LogLevel::DEBUG, "uart write head failed on " + kv.first);
-            continue;
-        }
-
-        ssize_t written = 0;
-        while (written < static_cast<ssize_t>(payload_size)) {
-            w = write(kv.second.fd, payload + written, payload_size - written);
-            if (w <= 0) {
-                log(LogLevel::DEBUG, "uart write payload failed on " + kv.first);
-                break;
-            }
-            written += w;
-        }
-
-        w = write(kv.second.fd, &checksum, 1);
-        if (w != 1) {
-            log(LogLevel::DEBUG, "uart write checksum failed on " + kv.first);
-            continue;
-        }
-
-        w = write(kv.second.fd, &tail, 1);
-        if (w != 1) {
-            log(LogLevel::DEBUG, "uart write tail failed on " + kv.first);
-        }
-    }
+    const auto frame = serial_protocol::encodeAimFrame(err_pix, aim_information);
+    std::lock_guard<std::mutex> lock(tx_mutex_);
+    tx_frame_ = frame;
+    ++tx_seq_;
 }
 
 bool SerialManager::getReceivedData(int& target, int& dart_id, float& encoder_angle) {
@@ -296,6 +332,22 @@ bool SerialManager::getReceivedData(int& target, int& dart_id, float& encoder_an
     dart_id = current_dart_id_;
     encoder_angle = current_encoder_angle_;
     return true;
+}
+
+bool SerialManager::hasValidData() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!ever_received_) return false;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - last_packet_time_).count();
+    return elapsed < SERIAL_STALE_MS;
+}
+
+bool SerialManager::isConnected() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& kv : serial_ports_) {
+        if (kv.second.fd >= 0) return true;
+    }
+    return false;
 }
 
 std::string SerialManager::getLastRxHex() const {
@@ -313,7 +365,9 @@ bool SerialManager::openPort(const std::string& path) {
         return false;
     }
 
-    int fd = open(path.c_str(), O_RDWR | O_NOCTTY | O_SYNC);
+    // O_NONBLOCK：read 由 poll 驱动，write 永不阻塞（以前用 O_SYNC，每帧 write 要等
+    // 物理发送完成，19 字节 @115200 ≈ 1.6ms，而且是在持锁 + 执行器线程上等）
+    int fd = open(path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) return false;
 
     struct termios tty{};
@@ -344,12 +398,24 @@ bool SerialManager::openPort(const std::string& path) {
     return true;
 }
 
-void SerialManager::closePort(const std::string& path) {
+void SerialManager::closePortLocked(const std::string& path) {
     auto it = serial_ports_.find(path);
     if (it != serial_ports_.end() && it->second.fd >= 0) {
         close(it->second.fd);
         it->second.fd = -1;
         it->second.active = false;
+        it->second.rx_buffer.clear();
+    }
+}
+
+void SerialManager::closeAllLocked() {
+    for (auto& kv : serial_ports_) {
+        if (kv.second.fd >= 0) {
+            close(kv.second.fd);
+            kv.second.fd = -1;
+            kv.second.active = false;
+            kv.second.rx_buffer.clear();
+        }
     }
 }
 
@@ -366,86 +432,6 @@ std::vector<std::string> SerialManager::scanAvailableACMPorts() {
     closedir(dir);
     std::sort(result.begin(), result.end());
     return result;
-}
-
-void SerialManager::parseData(SerialPortState& port, const std::string& port_name) {
-    // 接收包格式: 0xAA + VisionSend_s(12字节) + checksum(1字节) + 0x55
-    constexpr size_t packet_len = 1 + sizeof(VisionSendPacket) + 1 + 1;
-    size_t ri = 0;
-
-    while (true) {
-        const size_t buf_size = port.rx_buffer.size();
-        if (buf_size < packet_len) break;   // 攒不够一整包，等下次
-
-        // 在剩余数据里找包头 0xAA（要搜整个缓冲区，不只是首个 packet_len 字节：
-        // 垃圾数据可能很长，只看窗口会漏掉窗口之后的包头）
-        const auto header = std::find(port.rx_buffer.begin() + ri, port.rx_buffer.end(),
-                                      SERIAL_HEADER);
-        if (header == port.rx_buffer.end()) {
-            // 整个缓冲区都没有包头：前面这些字节不可能是包的一部分。
-            // 只保留最后 packet_len-1 个字节（它们可能是被切断的包头）。
-            // 必须丢弃，否则对端不按协议发数据时 rx_buffer 会无限增长（内存泄漏）。
-            if (port.rx_buffer.size() > packet_len - 1) {
-                port.rx_buffer.erase(port.rx_buffer.begin(),
-                                     port.rx_buffer.end() - (packet_len - 1));
-            }
-            return;
-        }
-        const size_t header_idx = static_cast<size_t>(header - port.rx_buffer.begin());
-
-        // 跳过包头前的垃圾字节：直接推进 ri，最后统一 erase
-        if (header_idx > ri) ri = header_idx;
-
-        if (port.rx_buffer.size() - ri < packet_len) break;   // 包被切断，等下次
-
-        // 校验
-        uint8_t checksum = 0;
-        for (size_t i = 1; i < 1 + sizeof(VisionSendPacket); i++) {
-            checksum += port.rx_buffer[ri + i];
-        }
-        size_t checksum_idx = ri + 1 + sizeof(VisionSendPacket);
-        if (port.rx_buffer[checksum_idx] != checksum) {
-            char msg[128];
-            snprintf(msg, sizeof(msg), "serial checksum mismatch on %s: expected %02X got %02X",
-                     port_name.c_str(), checksum, port.rx_buffer[checksum_idx]);
-            log(LogLevel::WARN, msg);
-            ++ri;
-            continue;
-        }
-        size_t tail_idx = checksum_idx + 1;
-        if (port.rx_buffer[tail_idx] != SERIAL_TAIL) {
-            char msg[128];
-            snprintf(msg, sizeof(msg), "serial tail mismatch on %s: expected %02X got %02X",
-                     port_name.c_str(), SERIAL_TAIL, port.rx_buffer[tail_idx]);
-            log(LogLevel::WARN, msg);
-            ++ri;
-            continue;
-        }
-
-        // 解析数据
-        VisionSendPacket data;
-        memcpy(&data, &port.rx_buffer[ri + 1], sizeof(data));
-
-        // 合法性校验：enemy 只能是 0=无目标 / 1=前哨站 / 2=基地，cur 只能是 0~3
-        // 越界按脏包丢弃（只记录，不更新状态，保留上一次的有效值）
-        if (data.enemy < 0 || data.enemy > MAX_TARGET_ID ||
-            data.cur < 0 || data.cur > MAX_DART_ID) {
-            char msg[160];
-            snprintf(msg, sizeof(msg), "serial payload out of range on %s: enemy=%d cur=%d (dropped)",
-                     port_name.c_str(), data.enemy, data.cur);
-            log(LogLevel::WARN, msg);
-            ri += packet_len;
-            continue;
-        }
-
-        current_target_ = data.enemy;
-        current_dart_id_ = data.cur;
-        current_encoder_angle_ = data.encoder_angle;
-        has_valid_data_.store(true);
-
-        ri += packet_len;
-    }
-    port.rx_buffer.erase(port.rx_buffer.begin(), port.rx_buffer.begin() + ri);
 }
 
 }  // namespace yq_dart_aim

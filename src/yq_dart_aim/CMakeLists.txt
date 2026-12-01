@@ -1,5 +1,13 @@
-cmake_minimum_required(VERSION 3.8)
+cmake_minimum_required(VERSION 3.16)  # target_link_directories(3.13)、CMAKE_BUILD_RPATH(3.8+)；Humble 自带 3.22
 project(yq_dart_aim)
+
+# V-13：没指定 BuildType 时默认 Release。以前 colcon build 不带 --cmake-args 时是空值，
+# GCC 不加任何 -O，手写的质心加权/解码循环全按 -O0 跑，白白慢 2~3 倍。
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+  set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release RelWithDebInfo MinSizeRel)
+endif()
+message(STATUS "yq_dart_aim: CMAKE_BUILD_TYPE = ${CMAKE_BUILD_TYPE}")
 
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 17)
@@ -11,15 +19,16 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
-find_package(image_transport REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(OpenCV REQUIRED)
+find_package(ament_index_cpp REQUIRED)
 
-add_executable(dart_aim_node
-  src/dart_aim_node.cpp
+# 公共源码：节点与单元测试共用（V-41）
+add_library(yq_dart_aim_core STATIC
   src/image_processor.cpp
   src/target_detector.cpp
   src/model_detector.cpp
@@ -30,6 +39,26 @@ add_executable(dart_aim_node
   src/param_tuner.cpp
   src/yaml_writer.cpp
 )
+target_include_directories(yq_dart_aim_core PUBLIC
+  include
+  ${OpenCV_INCLUDE_DIRS}
+)
+ament_target_dependencies(yq_dart_aim_core
+  rclcpp
+  rcl_interfaces
+  sensor_msgs
+  cv_bridge
+  std_msgs
+  geometry_msgs
+  OpenCV
+  ament_index_cpp
+)
+target_link_libraries(yq_dart_aim_core ${OpenCV_LIBS} opencv_dnn)
+
+add_executable(dart_aim_node
+  src/dart_aim_node.cpp
+)
+target_link_libraries(dart_aim_node yq_dart_aim_core)
 
 # ==================== 推理后端（可多选，运行期用 infer_backend 参数切换）====================
 #   CPU(ORT) : ONNX Runtime，跑切好的 .onnx
@@ -66,10 +95,10 @@ if(NOT DART_ENABLE_BPU STREQUAL "OFF")
   endif()
 endif()
 if(_bpu_ok)
-  target_sources(dart_aim_node PRIVATE src/model_backend_bpu.cpp)
-  target_include_directories(dart_aim_node PRIVATE ${DART_BPU_INCLUDE_DIR})
-  target_link_libraries(dart_aim_node ${DART_BPU_LIBRARY})
-  target_compile_definitions(dart_aim_node PRIVATE DART_HAVE_BPU)
+  target_sources(yq_dart_aim_core PRIVATE src/model_backend_bpu.cpp)
+  target_include_directories(yq_dart_aim_core PUBLIC ${DART_BPU_INCLUDE_DIR})
+  target_link_libraries(yq_dart_aim_core PUBLIC ${DART_BPU_LIBRARY})
+  target_compile_definitions(yq_dart_aim_core PUBLIC DART_HAVE_BPU)
   message(STATUS "yq_dart_aim: BPU 后端 = 启用 (${DART_BPU_LIBRARY})")
 endif()
 
@@ -100,17 +129,17 @@ if(NOT DART_ENABLE_ORT STREQUAL "OFF")
   endif()
 endif()
 if(_ort_ok)
-  target_sources(dart_aim_node PRIVATE src/model_backend_ort.cpp)
-  target_include_directories(dart_aim_node PRIVATE ${_ort_include})
+  target_sources(yq_dart_aim_core PRIVATE src/model_backend_ort.cpp)
+  target_include_directories(yq_dart_aim_core PUBLIC ${_ort_include})
   if(_ort_linkdir)
-    target_link_directories(dart_aim_node PRIVATE ${_ort_linkdir})
-    # 把 ORT 库目录写进 RPATH，保证运行时（含 systemd 启动）能找到 libonnxruntime.so
-    set_target_properties(dart_aim_node PROPERTIES
-      BUILD_RPATH "${_ort_linkdir}"
-      INSTALL_RPATH "${_ort_linkdir}")
+    target_link_directories(yq_dart_aim_core PUBLIC ${_ort_linkdir})
+    # 把 ORT 库目录写进 RPATH，保证运行时（含 systemd 启动）能找到 libonnxruntime.so。
+    # 对本包所有可执行文件生效（节点 + 单测）
+    set(CMAKE_BUILD_RPATH "${_ort_linkdir}")
+    set(CMAKE_INSTALL_RPATH "${_ort_linkdir}")
   endif()
-  target_link_libraries(dart_aim_node ${ORT_LIB})
-  target_compile_definitions(dart_aim_node PRIVATE DART_HAVE_ORT)
+  target_link_libraries(yq_dart_aim_core PUBLIC ${ORT_LIB})
+  target_compile_definitions(yq_dart_aim_core PUBLIC DART_HAVE_ORT)
   message(STATUS "yq_dart_aim: CPU(ORT) 后端 = 启用 (${ORT_LIB})")
 endif()
 
@@ -120,8 +149,8 @@ if(NOT DART_ENABLE_DNN STREQUAL "OFF")
   set(_dnn_ok ON)
 endif()
 if(_dnn_ok)
-  target_sources(dart_aim_node PRIVATE src/model_backend_dnn.cpp)
-  target_compile_definitions(dart_aim_node PRIVATE DART_HAVE_DNN)
+  target_sources(yq_dart_aim_core PRIVATE src/model_backend_dnn.cpp)
+  target_compile_definitions(yq_dart_aim_core PUBLIC DART_HAVE_DNN)
   message(STATUS "yq_dart_aim: DNN(OpenCV) 后端 = 启用")
 endif()
 
@@ -140,9 +169,9 @@ if(NOT DART_ENABLE_OPENVINO STREQUAL "OFF")
   endif()
 endif()
 if(_ov_ok)
-  target_sources(dart_aim_node PRIVATE src/model_backend_openvino.cpp)
-  target_link_libraries(dart_aim_node openvino::runtime)
-  target_compile_definitions(dart_aim_node PRIVATE DART_HAVE_OPENVINO)
+  target_sources(yq_dart_aim_core PRIVATE src/model_backend_openvino.cpp)
+  target_link_libraries(yq_dart_aim_core PUBLIC openvino::runtime)
+  target_compile_definitions(yq_dart_aim_core PUBLIC DART_HAVE_OPENVINO)
   message(STATUS "yq_dart_aim: OpenVINO 后端 = 启用 (${OpenVINO_VERSION})")
 endif()
 
@@ -150,29 +179,10 @@ if(NOT _bpu_ok AND NOT _ort_ok AND NOT _dnn_ok AND NOT _ov_ok)
   message(FATAL_ERROR "没有任何推理后端可用，dart_aim_node 无法编译")
 endif()
 
-# 编译期指定的默认后端（params.yaml 没写 infer_backend 时生效）
-target_compile_definitions(dart_aim_node PRIVATE
+# 编译期指定的默认后端（params.yaml 没写 infer_backend 时生效）；core 里的 chooseDefaultBackend 要用
+target_compile_definitions(yq_dart_aim_core PUBLIC
   DART_DEFAULT_INFER_BACKEND="${DART_INFER_BACKEND}")
 message(STATUS "yq_dart_aim: 默认推理后端 = ${DART_INFER_BACKEND}")
-
-# include directories for the target
-target_include_directories(dart_aim_node PRIVATE
-  include
-  ${OpenCV_INCLUDE_DIRS}
-)
-
-ament_target_dependencies(dart_aim_node
-  rclcpp
-  sensor_msgs
-  cv_bridge
-  image_transport
-  std_msgs
-  geometry_msgs
-  OpenCV
-)
-
-# link OpenCV libs (use plain signature to match ament_target_dependencies usage)
-target_link_libraries(dart_aim_node ${OpenCV_LIBS} opencv_dnn)
 
 install(TARGETS
   dart_aim_node
@@ -182,5 +192,33 @@ install(TARGETS
 install(DIRECTORY launch config model
   DESTINATION share/${PROJECT_NAME}
 )
+
+# ==================== 单元测试（V-41，不需要硬件）====================
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_serial_protocol test/test_serial_protocol.cpp)
+  target_link_libraries(test_serial_protocol yq_dart_aim_core)
+  ament_add_gtest(test_sg_filter test/test_sg_filter.cpp)
+  target_link_libraries(test_sg_filter yq_dart_aim_core)
+  ament_add_gtest(test_model_decode test/test_model_decode.cpp)
+  target_link_libraries(test_model_decode yq_dart_aim_core)
+  ament_add_gtest(test_yaml_writer test/test_yaml_writer.cpp)
+  target_link_libraries(test_yaml_writer yq_dart_aim_core)
+  ament_add_gtest(test_param_value test/test_param_value.cpp)
+  target_link_libraries(test_param_value yq_dart_aim_core)
+  ament_add_gtest(test_param_registry test/test_param_registry.cpp)
+  target_link_libraries(test_param_registry yq_dart_aim_core)
+  ament_add_gtest(test_target_detector test/test_target_detector.cpp)
+  target_link_libraries(test_target_detector yq_dart_aim_core)
+
+  # 格式检查：默认不进 colcon test（存量代码尚未按 .clang-format 重排，等单独一个
+  # "只做格式"的提交后再开）。开启：colcon build --cmake-args -DDART_ENABLE_FORMAT_TEST=ON
+  option(DART_ENABLE_FORMAT_TEST "把 clang-format 检查加进 colcon test" OFF)
+  if(DART_ENABLE_FORMAT_TEST)
+    find_package(ament_clang_format REQUIRED)
+    ament_clang_format(test_clang_format CONFIG_FILE .clang-format
+      src/*.cpp include/yq_dart_aim/*.hpp include/yq_dart_aim/common/*.hpp test/*.cpp)
+  endif()
+endif()
 
 ament_package()

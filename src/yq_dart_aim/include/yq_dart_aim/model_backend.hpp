@@ -49,26 +49,26 @@ struct RawOutput {
 // 只有被 CMake 编进来的后端才有定义，调用前必须先用 backendAvailable() 判断。
 namespace impl {
 namespace bpu {
-bool bpuLoad(const std::string& model_path, int raw_channels);
+bool bpuLoad(const std::string& model_path, int raw_channels, int intraop_threads);
 void bpuUnload();
 bool bpuInfer(const cv::Mat& bgr_image, RawOutput& raw);
 }  // namespace bpu
 
 namespace ort {
-bool ortLoad(const std::string& model_path, int raw_channels);
+bool ortLoad(const std::string& model_path, int raw_channels, int intraop_threads);
 void ortUnload();
 bool ortInfer(const cv::Mat& bgr_image, RawOutput& raw);
 }  // namespace ort
 
 namespace dnn {
-bool dnnLoad(const std::string& model_path, int raw_channels);
+bool dnnLoad(const std::string& model_path, int raw_channels, int intraop_threads);
 void dnnUnload();
 bool dnnInfer(const cv::Mat& bgr_image, RawOutput& raw);
 }  // namespace dnn
 
 // 注意：命名空间特意不叫 openvino，避免与全局 ::openvino（OpenVINO 库自身）冲突
 namespace ov_impl {
-bool ovLoad(const std::string& model_path, int raw_channels);
+bool ovLoad(const std::string& model_path, int raw_channels, int intraop_threads);
 void ovUnload();
 bool ovInfer(const cv::Mat& bgr_image, RawOutput& raw);
 }  // namespace ov_impl
@@ -78,7 +78,9 @@ bool ovInfer(const cv::Mat& bgr_image, RawOutput& raw);
 //
 // raw_channels: 原始输出最后一维的通道数（本模型族固定 28），
 //               用于在 (1,N,C) / (1,C,N) 两种布局之间消歧
-bool backendLoad(InferBackend backend, const std::string& model_path, int raw_channels);
+// intraop_threads: 后端内部线程数，目前只有 CPU(ORT) 后端使用
+bool backendLoad(InferBackend backend, const std::string& model_path, int raw_channels,
+                 int intraop_threads = 1);
 void backendUnload(InferBackend backend);
 bool backendInfer(InferBackend backend, const cv::Mat& bgr_image, RawOutput& raw);
 

@@ -5,9 +5,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <sys/stat.h>
+
+namespace fs = std::filesystem;
 
 namespace yq_dart_aim {
 
@@ -27,6 +30,13 @@ size_t indentOf(const std::string& line) {
     return n;
 }
 
+// 顶层 section 名归一化：允许传 "dart_aim_node" 或 "dart_aim_node:"，统一成不带冒号
+std::string sectionKey(const std::string& section) {
+    std::string s = trim(section);
+    while (!s.empty() && s.back() == ':') s.pop_back();
+    return s;
+}
+
 // 是否是"有内容的行"（非空、非纯注释）
 bool isContentLine(const std::string& line) {
     const std::string t = trim(line);
@@ -43,7 +53,39 @@ std::vector<std::string> readLines(const std::string& path, bool* ok) {
     return lines;
 }
 
-std::string formatValue(const YamlValue& v) {
+// 备份：path -> path.bak。文件不存在视为"无需备份"返回 true。
+// 以前是拼 shell 调 `cp -f 'x' 'y'`，路径里带单引号就炸，还要依赖 /bin/sh；
+// 改用 std::filesystem::copy_file，纯库调用、跨平台、无注入面。
+bool backupFile(const std::string& path) {
+    std::error_code ec;
+    if (!fs::exists(path, ec) || ec) return true;
+    const std::string bak = path + ".bak";
+    fs::remove(bak, ec);  // copy_file 的 overwrite 语义在各编译器实现上略有差异，先删再拷最稳
+    fs::copy_file(path, bak, ec);
+    return !ec;
+}
+
+bool writeAllLines(const std::string& path, const std::vector<std::string>& lines,
+                   std::string* error) {
+    std::ofstream out(path, std::ios::trunc);
+    if (!out.good()) {
+        if (error) *error = "写入失败(无法打开): " + path;
+        return false;
+    }
+    for (const auto& l : lines) out << l << "\n";
+    out.flush();
+    if (!out.good()) {
+        if (error) *error = "写入失败(磁盘满或权限): " + path;
+        out.close();
+        return false;
+    }
+    out.close();
+    return true;
+}
+
+}  // namespace
+
+std::string formatYamlValue(const YamlValue& v) {
     char buf[64];
     switch (v.kind) {
         case YamlValue::Kind::kInt:
@@ -53,8 +95,16 @@ std::string formatValue(const YamlValue& v) {
             return v.flag ? "true" : "false";
         case YamlValue::Kind::kString: {
             std::string s = v.str;
-            bool need_quote = s.empty() || s.find_first_of(":#{}[],&*?|-<>=!%@`\"' \t") != std::string::npos;
-            return need_quote ? "\"" + s + "\"" : s;
+            // 含 YAML 特殊字符/空串要加引号；内部的双引号与反斜杠转义
+            bool need_quote = s.empty() ||
+                s.find_first_of(":#{}[],&*?|-<>=!%@`\"' \t") != std::string::npos;
+            if (!need_quote) return s;
+            std::string esc;
+            for (char c : s) {
+                if (c == '"' || c == '\\') esc.push_back('\\');
+                esc.push_back(c);
+            }
+            return "\"" + esc + "\"";
         }
         case YamlValue::Kind::kDouble:
         default: {
@@ -79,16 +129,6 @@ std::string formatValue(const YamlValue& v) {
     }
 }
 
-bool backupFile(const std::string& path) {
-    struct stat st{};
-    if (stat(path.c_str(), &st) != 0) return false;  // 文件不存在，无需备份
-    std::string bak = path + ".bak";
-    std::string cmd = "cp -f '" + path + "' '" + bak + "'";
-    return system(cmd.c_str()) == 0;
-}
-
-}  // namespace
-
 bool readYamlValue(const std::string& yaml_path, const std::string& section,
                    const std::string& key, std::string* out) {
     bool ok = false;
@@ -96,7 +136,7 @@ bool readYamlValue(const std::string& yaml_path, const std::string& section,
     if (!ok) return false;
 
     bool in_section = false;
-    const std::string section_prefix = section + ":";
+    const std::string section_prefix = sectionKey(section) + ":";
     for (const auto& raw : lines) {
         if (!isContentLine(raw)) continue;
         const std::string line = trim(raw);
@@ -123,7 +163,7 @@ std::vector<std::string> listYamlKeys(const std::string& yaml_path,
     if (!ok) return keys;
 
     bool in_section = false;
-    const std::string section_prefix = section + ":";
+    const std::string section_prefix = sectionKey(section) + ":";
     for (const auto& raw : lines) {
         if (!isContentLine(raw)) continue;
         const std::string line = trim(raw);
@@ -182,12 +222,12 @@ bool updateYamlFile(const std::string& yaml_path, const std::string& section,
     }
     if (values.empty()) return true;
 
-    const std::string section_prefix = section + ":";
+    const std::string section_prefix = sectionKey(section) + ":";
 
     // 1) 先全部尝试"就地替换"
     std::vector<std::string> missing;
     for (const auto& kv : values) {
-        const std::string formatted = formatValue(kv.second);
+        const std::string formatted = formatYamlValue(kv.second);
         if (replaceKeyIn(lines, section_prefix, kv.first, formatted) ==
             std::string::npos) {
             missing.push_back(kv.first + ": " + formatted);
@@ -213,15 +253,42 @@ bool updateYamlFile(const std::string& yaml_path, const std::string& section,
         for (const auto& m : missing) lines.insert(lines.begin() + insert_at++, "    " + m);
     }
 
-    backupFile(yaml_path);
-    std::ofstream out(yaml_path, std::ios::trunc);
-    if (!out.good()) {
-        if (error) *error = "写入失败: " + yaml_path;
+    if (!backupFile(yaml_path)) {
+        if (error) *error = "备份失败: " + yaml_path + ".bak";
         return false;
     }
-    for (const auto& l : lines) out << l << "\n";
-    out.close();
-    return true;
+    return writeAllLines(yaml_path, lines, error);
+}
+
+bool writeYamlFile(const std::string& path, const std::string& section,
+                    const std::vector<std::string>& header,
+                    const std::vector<std::pair<std::string, YamlValue>>& values,
+                    std::string* error) {
+    std::vector<std::string> lines;
+    for (const auto& h : header) {
+        lines.push_back(h.empty() ? std::string("#") : ("# " + h));
+    }
+    if (!header.empty()) lines.emplace_back();
+    lines.push_back(sectionKey(section) + ":");
+    lines.push_back("  ros__parameters:");
+    for (const auto& kv : values) {
+        lines.push_back("    " + kv.first + ": " + formatYamlValue(kv.second));
+    }
+
+    std::error_code ec;
+    const fs::path parent = fs::path(path).parent_path();
+    if (!parent.empty() && !fs::exists(parent, ec)) {
+        fs::create_directories(parent, ec);
+        if (ec) {
+            if (error) *error = "创建目录失败: " + parent.string() + " (" + ec.message() + ")";
+            return false;
+        }
+    }
+    if (!backupFile(path)) {
+        if (error) *error = "备份失败: " + path + ".bak";
+        return false;
+    }
+    return writeAllLines(path, lines, error);
 }
 
 }  // namespace yq_dart_aim

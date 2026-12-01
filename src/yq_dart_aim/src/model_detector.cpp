@@ -7,6 +7,8 @@
 #include <opencv2/imgproc.hpp>
 #include <rclcpp/rclcpp.hpp>
 
+#include "common/constants.hpp"
+
 namespace yq_dart_aim {
 
 namespace {
@@ -72,6 +74,8 @@ bool ModelDetector::loadModel(const ModelParams& params) {
     unloadModel();  // 支持运行时换后端/换模型：先彻底卸载上一个
 
     params_ = params;
+    conf_threshold_.store(params_.conf_threshold);
+    nms_threshold_.store(params_.nms_threshold);
 
     if (params_.model_path.empty()) {
         return false;
@@ -83,13 +87,14 @@ bool ModelDetector::loadModel(const ModelParams& params) {
     }
 
     try {
-        if (!backendLoad(params_.backend, params_.model_path, kRawChannels)) {
+        if (!backendLoad(params_.backend, params_.model_path, kRawChannels, params_.intraop_threads)) {
             model_loaded_ = false;
             return false;
         }
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
         // 模型路径非法/文件损坏/格式不支持等一律视为加载失败，
         // 不能把异常抛到节点构造函数里（会直接终止进程）
+        RCLCPP_ERROR(modelLogger(), "模型加载异常: %s", e.what());
         model_loaded_ = false;
         return false;
     }
@@ -98,8 +103,12 @@ bool ModelDetector::loadModel(const ModelParams& params) {
     max_result_age_ms_.store(std::max(0, params_.max_result_age_ms));
     stop_.store(false);
     infer_thread_ = std::thread(&ModelDetector::inferenceLoop, this);
-    RCLCPP_INFO(modelLogger(), "推理后端 = %s, 模型 = %s", backendName(params_.backend),
-                params_.model_path.c_str());
+    RCLCPP_INFO(modelLogger(), "推理后端 = %s, 模型 = %s, conf=%.2f, nms=%.2f, 结果有效期=%s",
+                backendName(params_.backend), params_.model_path.c_str(),
+                params_.conf_threshold, params_.nms_threshold,
+                params_.max_result_age_ms > 0
+                    ? (std::to_string(params_.max_result_age_ms) + "ms").c_str()
+                    : "不限");
     return true;
 }
 
@@ -110,22 +119,15 @@ bool ModelDetector::isReady() const {
 void ModelDetector::submit(const cv::Mat& image) {
     if (!model_loaded_) return;
     std::lock_guard<std::mutex> lock(mutex_);
+    // 上一帧还没被推理线程取走：这一帧直接丢，不再 clone 2.7MB。
+    // 推理 22ms / 图像 33ms 时约 1/3 的 clone 是白做的；相机提帧率后更多。
+    if (new_frame_ready_.load()) return;
     latest_frame_ = image.clone();
     new_frame_ready_.store(true);
 }
 
 std::vector<TargetInfo> ModelDetector::getResults() {
     std::lock_guard<std::mutex> lock(mutex_);
-    const int max_age_ms = max_result_age_ms_.load();
-    if (max_age_ms > 0 && !latest_results_.empty()) {
-        const double age_ms = resultAgeMs();
-        if (age_ms > static_cast<double>(max_age_ms)) {
-            static rclcpp::Clock steady_clock(RCL_STEADY_TIME);
-            RCLCPP_WARN_THROTTLE(modelLogger(), steady_clock, 2000,
-                                 "模型结果过期: age=%.0fms > %dms，丢弃", age_ms, max_age_ms);
-            return {};
-        }
-    }
     return latest_results_;
 }
 
@@ -140,6 +142,11 @@ void ModelDetector::setMaxResultAgeMs(int ms) {
     max_result_age_ms_.store(clamped);
     const std::string text = (clamped > 0) ? (std::to_string(clamped) + " ms") : std::string("不限制");
     RCLCPP_INFO(modelLogger(), "模型结果有效期 = %s", text.c_str());
+}
+
+void ModelDetector::setDecodeParams(float conf_threshold, float nms_threshold) {
+    conf_threshold_.store(conf_threshold);
+    nms_threshold_.store(nms_threshold);
 }
 
 // ==================== 预处理 ====================
@@ -184,6 +191,9 @@ std::vector<TargetInfo> ModelDetector::decode(const RawOutput& raw, const Letter
         return results;
     }
 
+    // 阈值从原子量读：运行期 setDecodeParams 改了立即生效，不需要重载模型
+    const float conf_th = conf_threshold_.load();
+    const float nms_th = nms_threshold_.load();
     const int cls_off = kBoxChannels;
 
     // 1) 每个候选框取最大类别分数作为置信度
@@ -208,7 +218,7 @@ std::vector<TargetInfo> ModelDetector::decode(const RawOutput& raw, const Letter
     std::vector<int> order;
     order.reserve(static_cast<size_t>(raw.n));
     for (int a = 0; a < raw.n; ++a) {
-        if (conf[static_cast<size_t>(a)] >= params_.conf_threshold) {
+        if (conf[static_cast<size_t>(a)] >= conf_th) {
             order.push_back(a);
         }
     }
@@ -223,10 +233,10 @@ std::vector<TargetInfo> ModelDetector::decode(const RawOutput& raw, const Letter
     // 3) 同类内框 IoU NMS
     //    （与模型内置 NMS 同款：按框的 IoU 抑制，阈值默认 0.7；仅同类之间。
     //      详见上面 rectIoU 的注释：不用关键点四边形，量化后关键点抖动会漏压）
-    std::vector<cv::Rect2f> quads(order.size());
+    std::vector<cv::Rect2f> boxes(order.size());
     for (size_t i = 0; i < order.size(); ++i) {
         const float* p = raw.data + static_cast<size_t>(order[i]) * raw.row_stride;
-        quads[i] = cv::Rect2f(p[0], p[1], p[2] - p[0], p[3] - p[1]);
+        boxes[i] = cv::Rect2f(p[0], p[1], p[2] - p[0], p[3] - p[1]);
     }
     std::vector<size_t> kept_pos;
     kept_pos.reserve(std::min<size_t>(order.size(), kMaxDetections));
@@ -235,7 +245,7 @@ std::vector<TargetInfo> ModelDetector::decode(const RawOutput& raw, const Letter
         bool suppressed = false;
         for (size_t j : kept_pos) {
             if (cls[static_cast<size_t>(order[i])] == cls[static_cast<size_t>(order[j])] &&
-                rectIoU(quads[i], quads[j]) > params_.nms_threshold) {
+                rectIoU(boxes[i], boxes[j]) > nms_th) {
                 suppressed = true;
                 break;
             }
@@ -276,10 +286,36 @@ std::vector<TargetInfo> ModelDetector::decode(const RawOutput& raw, const Letter
 }
 
 // ==================== 推理线程 ====================
+bool ModelDetector::dropStaleResultsIfUnhealthy() {
+    // 连续失败若干次 && 上一次成功结果已经超过 MODEL_FAIL_CLEAR_MS：
+    // 清掉旧结果并推进 seq，让主循环拿到空结果走"无目标"分支，
+    // 而不是一直对着过期坐标发 aim=1。
+    if (infer_fail_count_.load() < MODEL_FAIL_MIN_STREAK) return false;
+    if (resultAgeMs() < static_cast<double>(MODEL_FAIL_CLEAR_MS)) return false;
+    bool cleared = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!latest_results_.empty()) {
+            latest_results_.clear();
+            cleared = true;
+        }
+    }
+    if (cleared) {
+        result_seq_.fetch_add(1);
+        RCLCPP_ERROR(modelLogger(),
+                     "模型连续 %u 次推理失败且结果已过期，已清空旧结果（防止对着过期坐标持续瞄准）",
+                     infer_fail_count_.load());
+    }
+    return cleared;
+}
+
 void ModelDetector::inferenceLoop() {
+    rclcpp::Clock steady_clock(RCL_STEADY_TIME);
     while (!stop_.load()) {
         while (!new_frame_ready_.load() && !stop_.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            // 空闲时也要能触发"推理已死"的降级：没有新帧不等于健康
+            dropStaleResultsIfUnhealthy();
         }
         if (stop_.load()) break;
 
@@ -287,6 +323,7 @@ void ModelDetector::inferenceLoop() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             frame = latest_frame_;
+            latest_frame_ = cv::Mat();  // 释放 2.7MB，推理期间不再持有
             new_frame_ready_.store(false);
         }
         if (frame.empty()) continue;
@@ -300,11 +337,11 @@ void ModelDetector::inferenceLoop() {
             if (!backendInfer(params_.backend, input_img, raw)) {
                 const uint32_t fails = infer_fail_count_.fetch_add(1) + 1;
                 if (fails == 1 || fails % 20 == 0) {
-                    static rclcpp::Clock steady_clock(RCL_STEADY_TIME);
                     RCLCPP_WARN_THROTTLE(modelLogger(), steady_clock, 5000,
                                          "模型推理连续失败 %u 次", fails);
                 }
-                continue;  // 推理失败，保留上一次结果
+                dropStaleResultsIfUnhealthy();
+                continue;
             }
 
             auto results = decode(raw, map, frame.size());
@@ -315,8 +352,12 @@ void ModelDetector::inferenceLoop() {
             last_result_ms_.store(nowMs());
             result_seq_.fetch_add(1);
             infer_fail_count_.store(0);
-        } catch (const std::exception&) {
-            // 推理异常，保留上一次结果
+        } catch (const std::exception& e) {
+            // 推理异常：以前这里什么都不做，出错了完全看不到
+            const uint32_t fails = infer_fail_count_.fetch_add(1) + 1;
+            RCLCPP_ERROR_THROTTLE(modelLogger(), steady_clock, 2000,
+                                  "模型推理异常（连续 %u 次）: %s", fails, e.what());
+            dropStaleResultsIfUnhealthy();
         }
     }
 }

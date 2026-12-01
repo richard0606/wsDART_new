@@ -55,13 +55,15 @@ std::string shapeToString(const std::vector<int64_t>& s) {
 namespace impl {
 namespace ort {
 
-bool ortLoad(const std::string& model_path, int raw_channels) {
+bool ortLoad(const std::string& model_path, int raw_channels, int intraop_threads) {
     g_channels = raw_channels;
     try {
         g_env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "dart_aim_model");
 
         Ort::SessionOptions opts;
-        opts.SetIntraOpNumThreads(4);
+        // 线程数由 ort_threads 参数决定（板端 4 核还要跑相机/主循环，建议 1；x86 可 4）。
+        // 以前硬编码 4，在 RDK X5 上会与其它线程抢核。
+        opts.SetIntraOpNumThreads(std::max(1, intraop_threads));
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         g_session = std::make_unique<Ort::Session>(*g_env, model_path.c_str(), opts);
 

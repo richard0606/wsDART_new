@@ -5,9 +5,9 @@
 //     infer_backend: BPU   -> 本文件（跑量化好的 .bin，板子部署用）
 //     infer_backend: CPU   -> model_backend_ort.cpp（跑 .onnx）
 //
-// ⚠️ 本文件的加载/推理路径尚未在 RDK X5 上实跑验证过（没有可用的 .bin 量化模型）。
-//    首次上板请先看加载日志，它会打印输入/输出的 tensorType / validShape / alignedShape /
+// ⚠️ 首次上板时先看加载日志，它会打印输入/输出的 tensorType / validShape / alignedShape /
 //    stride / scale，据此核对下面这些假设（哪条不对改哪里，逻辑都集中在 bpuInfer）：
+//    （2026-10 已在 RDK X5 实跑验证通过，见 docs/量化部署经验总结.md）
 //
 //   1) 头文件路径假定为 <hobot/dnn/hb_dnn.h> + <hobot/dnn/hb_sys.h>
 //   2) 模型是「切掉后处理」的那 439 个节点，输出 (1, 9072, 28)：
@@ -137,7 +137,7 @@ inline float dequant(int32_t t, float scale, const void* base, size_t idx) {
 namespace impl {
 namespace bpu {
 
-bool bpuLoad(const std::string& model_path, int raw_channels) {
+bool bpuLoad(const std::string& model_path, int raw_channels, int /*intraop_threads*/) {
     g_channels = raw_channels;
 
     const char* files[1] = {model_path.c_str()};
@@ -265,9 +265,16 @@ void bpuUnload() {
     if (g_input.sysMem[1].virAddr != nullptr) hbSysFreeMem(&g_input.sysMem[1]);
     g_input = hbDNNTensor{};
     g_out_buf.clear();
-    if (g_packed != nullptr) hbDNNRelease(g_packed);
-    g_packed = nullptr;
-    g_model = nullptr;
+    // 先释放模型句柄，再释放 packed 句柄。以前只释放 packed，model 句柄在每次
+    // 热重载（换模型/换后端）时都会泄漏一份；hbDNNRelease 对两种句柄各有重载。
+    if (g_model != nullptr) {
+        hbDNNRelease(g_model);
+        g_model = nullptr;
+    }
+    if (g_packed != nullptr) {
+        hbDNNRelease(g_packed);
+        g_packed = nullptr;
+    }
     g_loaded = false;
 }
 

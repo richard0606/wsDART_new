@@ -1,34 +1,40 @@
+# yq_dart_aim 打包默认参数（随 colcon build 更新，不要手改安装目录里的副本）
+#
+# 配置分层（优先级从低到高，后者覆盖前者）：
+#   1. 本文件                                        <包 share>/config/params.yaml
+#   2. config/profiles/<board|x86>.yaml               按平台差异项（start.launch.py 自动选）
+#   3. $DART_CONFIG_DIR/params_runtime.yaml          调参 SAVE 的产物（launch 自动叠加，可删除）
+#
+# 注意：
+#   - double 参数必须写成带小数点的字面量（130.0 而不是 130），否则 rclcpp 会把它声明成
+#     INTEGER，之后 ros2 param set / 调参 SET 都会因类型不匹配被拒（节点启动时会告警）。
+#   - 键名必须与 param_registry.cpp 一致，拼错的键启动时会被点名告警且不生效。
+#   - 相机参数（exposure_time / gain）属于 hik_camera 节点，这里列出只为调参菜单有默认值，
+#     真正生效的值在 hik_camera/config/camera_params.yaml（或 $DART_CONFIG_DIR/camera_params_runtime.yaml）。
 dart_aim_node:
   ros__parameters:
-    bound_rate: 115200
-    conf_threshold: 0.25
-    crop_height: 720
-    crop_width: 1280
-    enable_record: false
-    h_max: 80
+    # ─────────── HSV 颜色阈值（仅 use_model=false 时生效）───────────
+    # h_min > h_max 表示红色回绕：取 [h_min,180] ∪ [0,h_max]
     h_min: 35
-    image_topic: /image_raw
-    # 相机端直出的 JPEG；留空则退回订阅 raw /image_raw（2.76MB/帧，DDS 吞吐很低）
-    image_topic_compressed: /image_raw/jpeg
-    # auto = 按平台自动选：编译期默认可用就用它，否则 BPU -> OpenVINO -> ORT -> DNN 回退
-    # 也可显式写 CPU / BPU / OpenVINO / DNN；launch 参数 infer_backend 可覆盖本值
-    infer_backend: auto
-    max_area: 130.0
-    model_default_target: 2
-    model_input_height: 576
-    model_input_width: 768
-    model_nms_threshold: 0.7
-    model_path: ''
-    # 相对路径按 <包 share>/model/ 解析；绝对路径原样使用。
-    # CPU(ORT) 与 OpenVINO 共用同一份 cut .onnx，BPU 用 RDK X5 量化 .bin
-    model_path_bpu: praysky_coord_576x768.bin
-    model_path_cpu: praysky_coord_576x768_cut.onnx
-    model_result_max_age_ms: 0
-    # 调试图发布上限（/dart_debug、/model_debug 的 compressed 话题）
-    # 桌面端 NUC 上资源充足，按主回调上限放开
-    debug_max_fps: 60
-    morph_dilate_kernel_size: 5
+    h_max: 80
+    s_min: 75
+    s_max: 255
+    v_min: 50
+    v_max: 255
+
+    # ─────────── 形态学（仅 HSV 模式）───────────
+    # 核大小必须是奇数；以前偶数会被静默 ±1，现在直接拒绝
     morph_kernel_size: 3
+    morph_dilate_kernel_size: 5
+
+    # ─────────── 目标筛选（仅 HSV 模式）───────────
+    min_area: 4.0
+    max_area: 130.0
+
+    # ─────────── 瞄准与偏移 ───────────
+    p_err: 8.0
+    offset_y: 0.0
+    # offset_<目标><镖号>：目标 0=未指定 1=前哨站 2=基地；镖号 0~3
     offset_0_0: 35.0
     offset_0_1: 35.0
     offset_0_2: 35.0
@@ -41,21 +47,53 @@ dart_aim_node:
     offset_2_1: 29.0
     offset_2_2: 34.0
     offset_2_3: 30.0
-    offset_y: 0.0
-    p_err: 8.0
-    publish_compressed_mask: true
+
+    # ─────────── 相机参数（实际由 hik_camera 节点生效）───────────
+    exposure_time: 10000
+    gain: 8.0
+
+    # ─────────── 模型识别 ───────────
+    use_model: true
+    conf_threshold: 0.25
+    model_nms_threshold: 0.7
+    model_input_width: 768
+    model_input_height: 576
+    # 无串口提示（下位机断开/未发目标）时打哪个：0=不瞄准 1=前哨站 2=基地
+    model_default_target: 2
+    # 模型结果有效期(ms)，0=自动（BPU 250ms，其它后端不限制）
+    model_result_max_age_ms: 0
+    # CPU(ORT) 后端线程数：板端 1，x86 建议 4（profiles/x86.yaml 会覆盖）
+    ort_threads: 1
+    # auto = 按平台自动选：编译期默认可用就用它，否则 BPU -> OpenVINO -> ORT -> DNN 回退
+    # 也可显式写 CPU / BPU / OpenVINO / DNN；launch 参数 infer_backend:=... 可覆盖本值
+    infer_backend: auto
+    model_path: ''
+    # 相对路径按 <包 share>/model/ 解析；绝对路径原样使用。
+    # CPU(ORT) 与 OpenVINO 共用同一份 cut .onnx，BPU 用 RDK X5 量化 .bin
+    model_path_cpu: praysky_coord_576x768_cut.onnx
+    model_path_bpu: praysky_coord_576x768.bin
+
+    # ─────────── 系统与调试 ───────────
+    # 画面中部截取范围（不能超过图像尺寸 1280x720）
+    crop_width: 1280
+    crop_height: 720
+    use_serial: true
     publish_debug_image: true
-    s_max: 255
-    s_min: 75
-    # 调参通道（PC 用 tools/tune.py 连过来；留空=关闭）
-    # 三种写法任选其一：
+    publish_compressed_mask: true
+    enable_record: false
+    # /dart_debug /model_debug 的 JPEG 发布上限；板端 10 足够看，x86 可 60（profiles 覆盖）
+    debug_max_fps: 10
+    # 超过该时长没收到下位机包就打告警（端口保持打开，不重连）
+    serial_rx_timeout_ms: 3000
+    # 与下位机一致；改后需重启（不支持运行期修改）
+    bound_rate: 115200
+    usart_port: /dev/ttyACM0
+    # 调参通道（PC 用 tools/tune.py 连过来；留空=关闭）。三种写法任选其一：
     #   tcp:8766           走 USB 网络（Type-C 线连 PC，默认；PC 端零依赖）
     #   /dev/ttyACM1       USB-TTL 串口（第二个口，ttyACM0 给下位机 MCU）
-    #   /dev/ttyS1          板载硬件 UART（排针）
+    #   /dev/ttyS1         板载硬件 UART（排针）
     tune_port: tcp:8766
     tune_baud: 115200
-    usart_port: /dev/ttyACM0
-    use_model: true
-    use_serial: true
-    v_max: 255
-    v_min: 50
+    # 相机端直出的 JPEG；留空则退回订阅 raw /image_raw（2.76MB/帧，DDS 吞吐很低）
+    image_topic: /image_raw
+    image_topic_compressed: /image_raw/jpeg

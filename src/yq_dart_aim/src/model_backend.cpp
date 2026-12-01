@@ -111,30 +111,31 @@ bool parseInferBackendOrAuto(const std::string& text, InferBackend& out) {
 
 // 每个 case 都必须用编译开关包住：后端实现文件没编进来时，
 // 直接写 impl::xxx 调用会在链接期报 undefined reference（x86 无 hobot_dnn 即如此）。
-bool backendLoad(InferBackend backend, const std::string& model_path, int raw_channels) {
+bool backendLoad(InferBackend backend, const std::string& model_path, int raw_channels,
+                 int intraop_threads) {
     if (!backendAvailable(backend)) return false;
     switch (backend) {
         case InferBackend::kCpu:
 #ifdef DART_HAVE_ORT
-            return impl::ort::ortLoad(model_path, raw_channels);
+            return impl::ort::ortLoad(model_path, raw_channels, intraop_threads);
 #else
             return false;
 #endif
         case InferBackend::kBpu:
 #ifdef DART_HAVE_BPU
-            return impl::bpu::bpuLoad(model_path, raw_channels);
+            return impl::bpu::bpuLoad(model_path, raw_channels, intraop_threads);
 #else
             return false;
 #endif
         case InferBackend::kDnn:
 #ifdef DART_HAVE_DNN
-            return impl::dnn::dnnLoad(model_path, raw_channels);
+            return impl::dnn::dnnLoad(model_path, raw_channels, intraop_threads);
 #else
             return false;
 #endif
         case InferBackend::kOpenvino:
 #ifdef DART_HAVE_OPENVINO
-            return impl::ov_impl::ovLoad(model_path, raw_channels);
+            return impl::ov_impl::ovLoad(model_path, raw_channels, intraop_threads);
 #else
             return false;
 #endif

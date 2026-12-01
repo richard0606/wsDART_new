@@ -1,0 +1,7 @@
+# RDK X5（板端）差异项：叠加在 params.yaml 之上（start.launch.py 自动选择）
+# 只写与 params.yaml 不同的键；平台判断：platform.machine() in ('aarch64', 'arm64')
+dart_aim_node:
+  ros__parameters:
+    debug_max_fps: 10      # 板端调试 JPEG 10fps 够看，省 CPU 给推理
+    ort_threads: 1         # 板端用 BPU；CPU ORT 只做兜底，单线程避免抢核
+    infer_backend: auto    # auto 在 X5 上会选编译期默认的 BPU

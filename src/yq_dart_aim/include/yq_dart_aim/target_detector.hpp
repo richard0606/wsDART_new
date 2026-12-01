@@ -9,10 +9,10 @@
 
 namespace yq_dart_aim {
 
-// 目标检测参数
+// 目标检测参数（默认值只是兜底，真实值来自 params.yaml / 参数注册表）
 struct DetectParams {
-    double min_area = defaults::MIN_AREA;
-    double max_area = defaults::MAX_AREA;
+    double min_area = 4.0;
+    double max_area = 130.0;
 };
 
 // HSV 阈值检测器（实现 DetectorBase 接口）
@@ -31,6 +31,7 @@ public:
 
     // 根据下位机指定的目标（0=无目标, 1=前哨站, 2=基地）选择最终目标
     // 启动期的单目标歧义由本类内部状态管理（见 SINGLE_TARGET_WAIT_MS）
+    // current_target <= 0（无目标/非法）时直接返回 (-1,-1)，不再误打最左侧目标
     cv::Point2f selectTarget(const std::vector<TargetInfo>& targets, int current_target);
 
 private:

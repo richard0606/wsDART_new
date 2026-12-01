@@ -14,17 +14,32 @@ cv::Mat ImageProcessor::cropCenter(const cv::Mat& src, int crop_width, int crop_
     return src(cv::Rect(x, y, w, h));  // ROI 视图，零拷贝
 }
 
+cv::Mat ImageProcessor::thresholdHsv(const cv::Mat& hsv, const ImageProcessParams& params) {
+    cv::Mat mask;
+    if (params.h_min <= params.h_max) {
+        cv::inRange(hsv,
+                    cv::Scalar(params.h_min, params.s_min, params.v_min),
+                    cv::Scalar(params.h_max, params.s_max, params.v_max),
+                    mask);
+    } else {
+        // 红色回绕：H ∈ [h_min, 180] ∪ [0, h_max]
+        cv::Mat upper, lower;
+        cv::inRange(hsv, cv::Scalar(params.h_min, params.s_min, params.v_min),
+                    cv::Scalar(180, params.s_max, params.v_max), upper);
+        cv::inRange(hsv, cv::Scalar(0, params.s_min, params.v_min),
+                    cv::Scalar(params.h_max, params.s_max, params.v_max), lower);
+        cv::bitwise_or(upper, lower, mask);
+    }
+    return mask;
+}
+
 cv::Mat ImageProcessor::processCropped(const cv::Mat& cropped, const ImageProcessParams& params) {
     // BGR -> HSV
     cv::Mat hsv;
     cv::cvtColor(cropped, hsv, cv::COLOR_BGR2HSV);
 
-    // 阈值分割
-    cv::Mat mask;
-    cv::inRange(hsv,
-                cv::Scalar(params.h_min, params.s_min, params.v_min),
-                cv::Scalar(params.h_max, params.s_max, params.v_max),
-                mask);
+    // 阈值分割（支持 h_min > h_max 的红色回绕）
+    cv::Mat mask = thresholdHsv(hsv, params);
 
     // 形态学处理
     mask = applyMorphology(mask, params.morph_kernel_size, params.morph_dilate_kernel_size);

@@ -10,8 +10,8 @@ namespace yq_dart_aim {
 // 注意：offset_x / offset_y 的补偿由调用方在算瞄准中心时施加（全流程只施加一次），
 // calculate() 内部不再叠加，否则偏移会被放大 2 倍
 struct CalcParams {
-    double p_err = defaults::P_ERR;      // 误差缩放系数
-    double offset_y = defaults::OFFSET_Y;  // Y 方向偏移（由调用方施加）
+    double p_err = 8.0;      // 误差缩放系数
+    double offset_y = 0.0;   // Y 方向偏移（由调用方施加）
 };
 
 // 瞄准结果
@@ -40,7 +40,7 @@ public:
     double getCurrentOffsetX() const { return current_offset_x_; }
 
 private:
-    double current_offset_x_ = defaults::OFFSET_X;
+    double current_offset_x_ = 0.0;
 };
 
 }  // namespace yq_dart_aim

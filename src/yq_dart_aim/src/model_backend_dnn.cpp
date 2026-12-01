@@ -24,7 +24,7 @@ bool g_loaded = false;
 namespace impl {
 namespace dnn {
 
-bool dnnLoad(const std::string& model_path, int raw_channels) {
+bool dnnLoad(const std::string& model_path, int raw_channels, int /*intraop_threads*/) {
     try {
         g_net = cv::dnn::readNetFromONNX(model_path);
         g_net.setPreferableBackend(cv::dnn::DNN_BACKEND_OPENCV);

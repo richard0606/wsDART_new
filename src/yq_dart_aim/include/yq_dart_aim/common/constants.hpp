@@ -1,6 +1,5 @@
 #pragma once
 
-#include <chrono>
 #include <cstdint>
 
 namespace yq_dart_aim {
@@ -9,70 +8,34 @@ namespace yq_dart_aim {
 constexpr uint8_t SERIAL_HEADER = 0xAA;
 constexpr uint8_t SERIAL_TAIL = 0x55;
 
-// 串口接收超时（秒）
-constexpr auto SERIAL_RX_TIMEOUT = std::chrono::seconds(1);
-
 // 目标/飞镖 ID 范围
 constexpr int MAX_TARGET_ID = 2;
 constexpr int MAX_DART_ID = 3;
 
-// 默认参数值（必须与 config/params.yaml 保持一致：yaml 是唯一权威来源，
-// 这里的值只在 yaml 没加载成功时兜底，不一致会导致静默用另一套参数跑）
-namespace defaults {
-    // HSV 阈值
-    constexpr int H_MIN = 35;
-    constexpr int S_MIN = 75;
-    constexpr int V_MIN = 50;
-    constexpr int H_MAX = 80;
-    constexpr int S_MAX = 255;
-    constexpr int V_MAX = 255;
+// ── 瞄准判定（像素 / 毫秒）──
+// 连续多少毫秒 |err_x| < AIM_THRESHOLD 才算"已瞄准"。按时间而不是按帧数：
+// 帧率从 30fps 换到 100fps 时判定窗口不变。
+constexpr float AIM_THRESHOLD = 1.5f;    // 进入瞄准状态的误差阈值（像素）
+constexpr float AIM_DEAD_ZONE = 0.5f;    // 已瞄准后误差小于此值时下发 0（像素）
+constexpr int AIM_STEADY_MS = 150;        // 稳定在该阈值内多久算瞄准
 
-    // 偏移
-    constexpr double OFFSET_X = 35.0;
-    constexpr double OFFSET_Y = 0.0;
+// ── 模型推理健康 ──
+// 连续失败 >= MODEL_FAIL_MIN_STREAK 次且距上次成功结果超过 MODEL_FAIL_CLEAR_MS，
+// 就把旧结果清掉，让主循环走"无目标"分支，避免一直对着过期坐标发 aim=1。
+constexpr int MODEL_FAIL_MIN_STREAK = 3;
+constexpr int MODEL_FAIL_CLEAR_MS = 1000;
+// infer_backend=BPU 且 model_result_max_age_ms=0 时的自动有效期（ORT 单帧 ~500ms，保持不限）
+constexpr int MODEL_AUTO_MAX_AGE_BPU_MS = 250;
 
-    // 串口
-    constexpr int BAUD_RATE = 115200;
-    constexpr bool USE_SERIAL = true;
+// ── 串口 ──
+// 距最近一包合法数据超过此时长，hasValidData() 变 false：下位机断开后不再沿用旧的目标提示
+constexpr int SERIAL_STALE_MS = 500;
+constexpr int SERIAL_RX_TIMEOUT_DEFAULT_MS = 3000;
 
-    // 图像裁剪
-    constexpr int CROP_WIDTH = 1280;
-    constexpr int CROP_HEIGHT = 720;
+// ── 心跳 ──
+// /dart_aim/heartbeat 的发布周期，看门狗用它判断"进程活着但执行器卡死"
+constexpr int HEARTBEAT_MS = 200;
 
-    // 形态学
-    constexpr int MORPH_KERNEL_SIZE = 3;
-    constexpr int MORPH_DILATE_KERNEL_SIZE = 5;
-
-    // 目标筛选
-    constexpr double MIN_AREA = 4.0;
-    constexpr double MAX_AREA = 130.0;
-
-    // 坐标计算
-    constexpr double P_ERR = 8.0;
-    constexpr float AIM_THRESHOLD = 1.5f;   // 连续帧瞄准判定阈值（像素）
-    constexpr float AIM_DEAD_ZONE = 0.5f;   // 已瞄准后的死区（像素）
-
-    // 调试输出
-    constexpr bool PUBLISH_DEBUG_IMAGE = true;
-    constexpr bool PUBLISH_COMPRESSED_MASK = true;
-
-    // 录制转发话题（/debug_record/*），仅录制功能开启时才创建
-    constexpr bool ENABLE_RECORD = false;
-
-    // 模型模式：下位机没给过目标提示时的兜底目标（1=前哨站, 2=基地, 0=不瞄准）
-    constexpr int MODEL_DEFAULT_TARGET = 2;
-
-    // 模型结果有效期(ms)，0=不限制（ORT 单帧 500ms 左右，限制反而会误杀）
-    constexpr int MODEL_MAX_RESULT_AGE_MS = 0;
-
-    // 调参通道（独立于下位机 MCU 的串口；留空=关闭）。
-    // 默认走 USB 网络：只需一根 Type-C 线，PC 端跑 tools/tune.py 即可，
-    // 不需要额外 USB-TTL，也不用装 pyserial。
-    // 其它写法："/dev/ttyACM1"（USB-TTL 串口）、"/dev/ttyS1"（板载硬件 UART）。
-    constexpr const char* TUNE_PORT = "tcp:8766";
-    constexpr int TUNE_BAUD = 115200;
-
-    // 模型模式的二级开关：推理后端（CPU=ONNX Runtime / BPU=hobot_dnn / DNN=OpenCV）
-    constexpr const char* INFER_BACKEND = "CPU";}
+// 参数默认值一律在 param_registry.hpp（唯一数据源）与 config/params.yaml，这里不再抄一份。
 
 }  // namespace yq_dart_aim
