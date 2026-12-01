@@ -111,3 +111,7 @@ dataset_*/
 
 # 调参 SAVE 自动生成的备份
 *.yaml.bak
+
+# 运行时配置目录（$DART_CONFIG_DIR：params_runtime.yaml / camera_params_runtime.yaml / presets/）
+# 由调参 SAVE 写出、launch 自动叠加，属于每台机器自己的状态，不入库
+config_runtime/

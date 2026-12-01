@@ -24,6 +24,11 @@ fi
 install -m 755 "$SCRIPT_DIR/rm_clean_up.sh" /usr/sbin/rm_clean_up.sh
 install -m 755 "$SCRIPT_DIR/rm_watch_dog.sh" /usr/sbin/rm_watch_dog.sh
 
+# 运行时配置目录：服务以 USER_NAME 运行，调参 SAVE 要往里写，所以属主得是它
+mkdir -p "$WORKSPACE_DIR/config_runtime/presets"
+chown -R "$USER_NAME":"$USER_NAME" "$WORKSPACE_DIR/config_runtime"
+echo "运行时配置目录: $WORKSPACE_DIR/config_runtime (DART_CONFIG_DIR)"
+
 # USB 网络调参通道（RNDIS/ECM over Type-C）只适用于 RDK X5 板端，
 # x86（NUC/开发机）上跳过；板端首次安装时用 ENABLE_USB_NETWORK=1 显式打开。
 if [ -z "${ENABLE_USB_NETWORK:-}" ]; then
@@ -46,9 +51,12 @@ else
 fi
 
 # 动态创建 systemd service 文件内容
+# - DART_CONFIG_DIR：调参 SAVE 的运行时配置目录（params_runtime.yaml / camera_params_runtime.yaml / presets），
+#   launch 自动叠加；放在工作区的 config_runtime/（已 .gitignore），colcon build 不会碰它
+# - TimeoutStopSec 要大于 rm_watch_dog.sh 里等待整组退出的 STOP_WAIT_SECS(8s)，否则 systemd 会直接 SIGKILL
 SERVICE_CONTENT=$(cat << EOF
 [Unit]
-Description=FYT2024 Vision Project
+Description=RM Dart Vision (yq_dart_aim)
 After=network-online.target
 Wants=network-online.target
 
@@ -56,10 +64,11 @@ Wants=network-online.target
 User=$USER_NAME
 Type=simple
 Environment=WORKSPACE_DIR=$WORKSPACE_DIR
+Environment=DART_CONFIG_DIR=$WORKSPACE_DIR/config_runtime
 ExecStart=/usr/sbin/rm_watch_dog.sh
 ExecStop=/usr/sbin/rm_clean_up.sh
 Restart=always
-TimeoutStopSec=10
+TimeoutStopSec=15
 RestartSec=10s
 WorkingDirectory=$HOME_DIR
 
