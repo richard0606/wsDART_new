@@ -173,7 +173,7 @@ def calibrate(images, cols, rows, square, fisheye=False):
 
     return dict(rms=float(rms), K=K, dist=np.asarray(dist).reshape(-1), size=size,
                 used=len(objpoints), per_image=per_image, fisheye=fisheye,
-                samples=[os.path.basename(p) for p in images[:0]])
+                images=[os.path.basename(p) for p in images])   # V-27：以前叫 samples 且恒为空
 
 
 def to_yaml_dict(cal, camera_name: str) -> dict:
@@ -183,6 +183,9 @@ def to_yaml_dict(cal, camera_name: str) -> dict:
     else:
         model = "plumb_bob"
         coeffs = [float(x) for x in dist[:5]]
+    # 投影矩阵 P = [K | 0]（3x4，12 个元素）。以前手工拼成 16 个元素，camera_info_manager
+    # 加载时会按 3x4 读取越界/报错
+    P = np.hstack([K, np.zeros((3, 1))]).reshape(-1)
     return {
         "image_width": int(w),
         "image_height": int(h),
@@ -193,8 +196,7 @@ def to_yaml_dict(cal, camera_name: str) -> dict:
         "rectification_matrix": {"rows": 3, "cols": 3,
                                  "data": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]},
         "projection_matrix": {"rows": 3, "cols": 4,
-                              "data": [float(v) for v in K.reshape(-1)] + [0.0]
-                                      + [0.0] * 5 + [1.0, 0.0]},
+                              "data": [float(v) for v in P]},
     }
 
 

@@ -45,6 +45,38 @@ import time
 DEFAULT_BOARD_IP = "192.168.128.10"
 DEFAULT_PC_IP = "192.168.128.1"
 
+# ---------------------------------------------------------------- 请求 id
+# 板子侧 ParamTuner 支持行尾 " #<id>"：应答 JSON 里原样带回 "id"。
+# SET 走异步（ROS 参数回调）时应答可能晚于后续命令到达，没有 id 就会把应答配给错的命令。
+_REQ_ID = 0
+
+
+def _next_req_id() -> int:
+    global _REQ_ID
+    _REQ_ID += 1
+    return _REQ_ID
+
+
+def _pop_reply(rx: bytes, want_id: int):
+    """从接收缓冲里取一条应答。返回 (dict|None, 剩余 rx)。
+    只接受 id 匹配的应答；老固件不带 id 字段，视为匹配（兼容）。"""
+    while b"\n" in rx:
+        raw, _, rx = rx.partition(b"\n")
+        text = raw.decode("utf-8", "replace").strip()
+        if not text:
+            continue
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if "id" in obj and obj["id"] != want_id:
+            continue      # 别的请求（多半是之前异步 SET）的应答，跳过
+        return obj, rx
+    return None, rx
+
+
 # ---------------------------------------------------------------- 串口封装
 class Link:
     """串口连接：优先 pyserial，没有就用 termios 自己实现（Linux）"""
@@ -143,34 +175,28 @@ class Link:
                 pass
 
     def cmd(self, line: str, timeout: float = 1.0) -> dict | None:
-        """发一行命令，等一行 JSON 应答"""
-        self._write_bytes((line + "\n").encode())
+        """发一行命令，等它的 JSON 应答（按请求 id 关联，跳过迟到的异步应答）"""
+        rid = _next_req_id()
+        self._write_bytes(f"{line} #{rid}\n".encode())
         deadline = time.time() + timeout
-        while time.time() < deadline:
-            while b"\n" in self._rx:
-                raw, _, self._rx = self._rx.partition(b"\n")
-                text = raw.decode("utf-8", "replace").strip()
-                if not text:
-                    continue
-                try:
-                    return json.loads(text)
-                except json.JSONDecodeError:
-                    continue
+        while True:
+            reply, self._rx = _pop_reply(self._rx, rid)
+            if reply is not None:
+                return reply
+            if time.time() >= deadline:
+                return None
             chunk = self._read_bytes()
             if chunk:
                 self._rx += chunk
             else:
                 time.sleep(0.02)
-        return None
 
 
 class NetLink:
     """USB 网络通道：和板子上的 ParamTuner 通过 TCP 通信
 
-    板子侧需要在 dart_aim_node 里把 tune_port 设为 "tcp:8766" 之类的地址，
-    或者用本仓库 tools/tune_tcp_server.py 起一个 TCP->串口 转发。
-
-    简单起见：板子侧 ParamTuner 监听 TCP，PC 直连。
+    板子侧在 params.yaml 里把 tune_port 设为 "tcp:8766"，dart_aim_node 自己监听 TCP，
+    PC 直连即可（不需要任何转发程序）。
     """
 
     def __init__(self, host: str, port: int, timeout: float = 1.0):
@@ -183,6 +209,13 @@ class NetLink:
     def open(self):
         if self.sock is not None:
             return True          # 已经连上了，不要重复建连接（否则泄漏旧 socket）
+        # 板子不在线时 create_connection 在某些平台上会卡到系统 SYN 重传超时（>20s）。
+        # 先用系统 ping 探一下（Windows 用 -n 1 -w 1000，其它平台 -c 1 -W 1），再连。
+        if not _host_reachable(self.host):
+            print(f"主机 {self.host} 不可达（ping 无响应）：检查 USB 网线/板子是否上电",
+                  file=sys.stderr)
+            return False
+        socket.setdefaulttimeout(2.0)   # 兜底：connect/send/recv 都不要无限等
         try:
             self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
             self.sock.settimeout(self.timeout)
@@ -204,32 +237,43 @@ class NetLink:
     def cmd(self, line: str, timeout: float = 1.0) -> dict | None:
         if self.sock is None:
             return None
+        rid = _next_req_id()
         try:
-            self.sock.sendall((line + "\n").encode())
+            self.sock.sendall(f"{line} #{rid}\n".encode())
         except OSError:
             return None
         deadline = time.time() + timeout
-        while time.time() < deadline:
-            while b"\n" in self._rx:
-                raw, _, self._rx = self._rx.partition(b"\n")
-                text = raw.decode("utf-8", "replace").strip()
-                if not text:
-                    continue
-                try:
-                    return json.loads(text)
-                except json.JSONDecodeError:
-                    continue
+        while True:
+            reply, self._rx = _pop_reply(self._rx, rid)
+            if reply is not None:
+                return reply
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None
             try:
-                self.sock.settimeout(max(0.05, deadline - time.time()))
+                self.sock.settimeout(max(0.05, remaining))
                 chunk = self.sock.recv(4096)
                 if not chunk:
-                    return None
+                    return None      # 对端关闭
                 self._rx += chunk
             except (socket.timeout, TimeoutError):
                 continue
             except OSError:
                 return None
-        return None
+
+
+def _host_reachable(host: str, timeout_ms: int = 1000) -> bool:
+    """用系统 ping 快速探测主机是否在线；探测本身失败（没装 ping/被禁）也当作可达，交给 connect 判定"""
+    import subprocess
+    try:
+        if os.name == "nt":
+            cmd = ["ping", "-n", "1", "-w", str(timeout_ms), host]
+        else:
+            cmd = ["ping", "-c", "1", "-W", str(max(1, timeout_ms // 1000)), host]
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return True
 
 
 def list_ports() -> list[str]:

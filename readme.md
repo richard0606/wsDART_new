@@ -4,14 +4,42 @@
 
 ```bash
 source /opt/ros/humble/setup.bash
-source /root/dart_ws_on/install/setup.bash
+source /path/to/wsDART_new/install/setup.bash      # RDK X5 上是 /root/dart_ws_on
 ros2 launch yq_dart_aim start.launch.py
 ```
 
-禁用 foxglove 可视化：
+`debug`（foxglove_bridge）**默认关闭**：板端比赛时不把全部话题镜像出去吃带宽。需要看图时：
+
 ```bash
-ros2 launch yq_dart_aim start.launch.py debug:=false
+ros2 launch yq_dart_aim start.launch.py debug:=true
 ```
+
+## 配置分层（每台机器一套，改默认值与改现场值分开）
+
+```
+<包 share>/config/params.yaml              打包默认值（改它 = 改代码里的默认，随 colcon build 更新）
+  └ config/profiles/{board,x86}.yaml        平台差异项：aarch64 选 board，其它选 x86（launch 自动选）
+      └ $DART_CONFIG_DIR/params_runtime.yaml   调参 SAVE 的产物，launch 自动叠加（存在才叠加）
+```
+
+- `DART_CONFIG_DIR` 由 `register_service.sh` 设成 `<工作区>/config_runtime/`（已 .gitignore）；
+  手动 `ros2 launch` 想叠加运行时文件就先 `export DART_CONFIG_DIR=<工作区>/config_runtime`。
+- 相机参数同理：`camera_params.yaml` → `$DART_CONFIG_DIR/camera_params_runtime.yaml`。
+- 回到默认：删掉 `params_runtime.yaml`（和 `camera_params_runtime.yaml`）重启即可。
+- launch 参数 `crop_width` / `crop_height` / `infer_backend` **不传就不覆盖** yaml（以前默认值会无条件覆盖）。
+- 启动日志会逐项打印生效参数，并对 yaml 里拼错的键名、把 double 写成整数字面量（`130` 而非 `130.0`）的参数告警。
+- `hik_camera_node` 启动时校验 `camera_info.yaml` 的尺寸与实际输出一致，不一致只发图不发 camera_info 并打 ERROR。
+
+## 心跳与看门狗
+
+- `dart_aim_node` 由**执行器线程**每 200ms 发一帧 `std_msgs/Header` 到 `/dart_aim/heartbeat`：
+  进程活着但执行器卡死（例如以前相机参数同步 `wait_for` 阻塞）时心跳会停。
+- `rm_watch_dog.sh`（`rm.service`）判活三件事，任一失败重启整栈：
+  1. `timeout 5 ros2 node list --no-daemon`（不依赖 ros2 daemon），失败再用 `pgrep -x` 兜底；
+  2. `timeout 3 ros2 topic echo --once --no-daemon /dart_aim/heartbeat`；
+  3. 同样方式检查 `/image_raw/jpeg`（相机出流）。
+- 停止用 `setsid` + 整组 `SIGINT`，最多等 8s 再 `SIGKILL`，**确认退出后才重新拉起**（避免旧相机节点还握着设备）。
+- 验证：`kill -STOP $(pgrep -x dart_aim_node)` 冻结进程 → 5s 内看门狗日志出现 `heartbeat lost`。
 
 ## 调参（不用浏览器）
 
@@ -45,7 +73,9 @@ python3 tools/tune.py --port COM5           # 明确走串口（需 pyserial）
 ```bash
 cd /path/to/wsDART_new      # RDK X5 上是 /root/dart_ws_on，NUC 上是 ~/DART_WS
 source /opt/ros/humble/setup.bash
-colcon build
+colcon build                # 两个包默认 Release（-O3）；要调试符号用 --cmake-args -DCMAKE_BUILD_TYPE=RelWithDebInfo
+colcon test --packages-select yq_dart_aim   # 不需要硬件的单测（串口协议/SG 滤波/模型解码/yaml/注册表/目标筛选）
+colcon test-result --all
 ```
 
 ## 图像处理放在哪：相机侧 vs 主机侧
@@ -58,7 +88,7 @@ colcon build
 | 裁剪（ROI） | **相机** | `roi_height: 720`，相机只传下游要用的行 |
 | 去马赛克 Bayer→BGR | 主机 | 相机不支持 BGR8 直出，只能在主机做（已用 OpenCV 替代更慢的 SDK 转换） |
 | 图像传输 | **相机直发 JPEG** | 1280×720 bgr8 每帧 2.76MB，在 Fast DDS 上实测只能送出 2~6fps；改用 `/image_raw/jpeg`（约 100KB/帧），全链路稳定 30Hz |
-| JPEG 调试图 | 主机独立线程 | 限速 `debug_max_fps`（默认 60，实际跟满主回调），编码前缩到 640 宽 |
+| JPEG 调试图 | 主机独立线程 | 限速 `debug_max_fps`（板端 10，x86 60，见 `config/profiles/`），编码前缩到 640 宽 |
 
 **为什么相机 ISP 不可用**（实测，不是猜测）：
 
@@ -164,7 +194,8 @@ yq_dart_aim: CPU(ORT) 后端 = 启用 (/usr/local/lib/libonnxruntime.so)
 - 1280×720 bgr8 每帧 2.76 MB，经 Fast DDS 实测只能送出 **2~6 fps**（与 QoS、CycloneDDS 无关）；
 - 改为相机节点直接发布 `/image_raw/jpeg`（约 100 KB/帧），dart_aim 端解码，
   DDS 带宽 **105 MB/s → 2.9 MB/s**，主回调/调试图全部稳定 **30 Hz**；
-- 发布侧限频 30 fps（未到发布时刻直接释放缓冲，连去马赛克也省掉）；
+- 相机侧 `acquisition_fps: 30` 限采集帧率；节点侧 `publish_fps: 0`（不限，需要再压才开），
+  raw/JPEG 都只在有订阅者时才序列化发布；
 - 关闭自动曝光/自动增益：暗光下曝光被自动拉长会把帧率拖到约 12 fps。
 
 ## 生产部署（systemd 开机自启）
@@ -174,8 +205,10 @@ cd /path/to/wsDART_new/src/rm_start
 sudo WORKSPACE_DIR=/path/to/wsDART_new ./register_service.sh
 ```
 
-- 服务名 `rm.service`，看门狗每 5 秒检查 `dart_aim_node` / `hik_camera`，掉线自动重启；
+- 服务名 `rm.service`，看门狗每 5 秒按「节点在线 + `/dart_aim/heartbeat` + `/image_raw/jpeg`」判活，
+  掉线/卡死自动重启整栈（见上面「心跳与看门狗」）；
 - 运行日志在 `<工作区>/screen.output`，看门狗日志 `/tmp/rm_watchdog.log`；
+- 运行时配置目录 `<工作区>/config_runtime/`（`DART_CONFIG_DIR`，调参 SAVE 写这里）；
 - USB 网络调参服务（`dart-usb-network.service`）只在 aarch64 板端安装，x86 上自动跳过。
 
 ## 调试命令
@@ -295,7 +328,7 @@ ros2 node info /dart_aim_node
 ls /root/.ros/log/
 
 # 查看 launch 输出
-cat /root/dart_ws_on/screen.output
+cat /path/to/wsDART_new/screen.output      # 工作区根目录下
 ```
 
 ### 常见问题排查

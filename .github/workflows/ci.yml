@@ -1,0 +1,101 @@
+name: build-and-test
+
+# CI（V-41）：在 ros:humble 容器里编译两个包，并跑 yq_dart_aim 不依赖硬件的单元测试。
+#   - hikSDK 的 amd64 .so 在仓库里，x86 runner 可直接链接（不需要相机）
+#   - dart_aim_node 不启动，只编译；测试覆盖串口协议 / SG 滤波 / 模型解码 / yaml / 注册表 / 目标筛选
+# 本地等价命令见根目录 readme「编译」一节。
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    container:
+      image: ros:humble
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools and ROS dependencies
+        shell: bash
+        run: |
+          set -e
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            python3-colcon-common-extensions python3-colcon-mixin python3-rosdep \
+            python3-vcstool clang-format \
+            ros-humble-ament-cmake-gtest ros-humble-ament-clang-format \
+            ros-humble-camera-info-manager ros-humble-image-transport \
+            ros-humble-cv-bridge ros-humble-rclcpp-components ros-humble-foxglove-bridge
+          rosdep init 2>/dev/null || true
+          rosdep update --rosdistro humble
+          rosdep install --from-paths src --ignore-src -r -y
+
+      - name: Build (Release)
+        shell: bash
+        run: |
+          set -e
+          source /opt/ros/humble/setup.bash
+          colcon build --symlink-install \
+            --cmake-args -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            --event-handlers console_cohesion+
+          echo "---- 编译器实际用的优化flag（应含 -O3）----"
+          grep -h -- '-O3' build/yq_dart_aim/CMakeFiles/yq_dart_aim_core.dir/flags.make | head -2 || true
+
+      - name: Check installed layout
+        shell: bash
+        run: |
+          set -e
+          test -x install/yq_dart_aim/lib/yq_dart_aim/dart_aim_node
+          test -f install/yq_dart_aim/share/yq_dart_aim/config/params.yaml
+          test -f install/yq_dart_aim/share/yq_dart_aim/config/profiles/board.yaml
+          test -f install/yq_dart_aim/share/yq_dart_aim/config/profiles/x86.yaml
+          test -f install/hik_camera/share/hik_camera/launch/hik_camera.launch.py
+          ls -l install/hik_camera/lib | sed -n '1,20p'
+
+      - name: Unit tests (no hardware needed)
+        shell: bash
+        run: |
+          set -e
+          source /opt/ros/humble/setup.bash
+          source install/setup.bash
+          colcon test --packages-select yq_dart_aim --event-handlers console_cohesion+
+          colcon test-result --all --verbose
+
+      - name: Python / shell syntax check
+        shell: bash
+        run: |
+          set -e
+          python3 -m py_compile tools/tune.py tools/calibrate_camera.py tools/collect_dataset.py \
+            src/yq_dart_aim/launch/start.launch.py src/ros2_hik_camera/launch/hik_camera.launch.py
+          bash -n src/rm_start/rm_watch_dog.sh
+          bash -n src/rm_start/register_service.sh
+          bash -n src/rm_start/rm_clean_up.sh
+          bash -n tools/migrate_config.sh
+          bash -n tools/collect_class.sh
+          bash -n tools/setup_usb_network.sh
+          # launch 文件能被 launch 模块解析（import 级别检查，不启动节点）
+          python3 - <<'PY'
+          import importlib.util, os, sys
+          os.environ.setdefault('AMENT_PREFIX_PATH', os.path.abspath('install'))
+          for f in ['src/yq_dart_aim/launch/start.launch.py',
+                    'src/ros2_hik_camera/launch/hik_camera.launch.py']:
+              spec = importlib.util.spec_from_file_location('m', f)
+              m = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(m)
+              assert callable(getattr(m, 'generate_launch_description', None)), f
+              print('launch ok:', f)
+          PY
+
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: colcon-logs
+          path: |
+            log/**/*.log
+            build/**/*.log
+          if-no-files-found: ignore

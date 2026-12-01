@@ -274,7 +274,7 @@ docker run --rm -v ~/horizon_work:/work -w /work \
 
 ```bash
 source /opt/ros/humble/setup.bash
-cd /root/dart_ws_on
+cd /path/to/wsDART_new      # 换成你的工作区路径（板端默认位置见 readme 开头）
 colcon build
 ```
 
@@ -294,7 +294,7 @@ colcon build
 ```yaml
 use_model: true
 infer_backend: BPU
-model_path_bpu: /root/dart_ws_on/src/yq_dart_aim/model/praysky_coord_576x768.bin
+model_path_bpu: /path/to/wsDART_new/src/yq_dart_aim/model/praysky_coord_576x768.bin   # 按实际工作区路径改
 model_input_width: 768
 model_input_height: 576
 conf_threshold: 0.25      # 先 0.25，误检多就往上调
@@ -415,8 +415,10 @@ ros2 topic hz /image_raw
    **标定偏移表和模型输入都不用重做**；改这个窗口 = 必须重新场地标定偏移。
    实测收益：相机节点 CPU 25%→19%（单核），去马赛克 4.47ms→3.06ms，帧率 113→134fps。
    改 `crop_height` 时要同步改 `roi_height`，否则会多传或少传用不到的行。
-7. **曝光时间直接决定帧率上限**：当前 `exposure_time: 50000`（= 50ms）→ 相机最多 **20fps**。
-   模型推理再叠加几十~几百毫秒，实际出图率会更低。如果瞄准环需要更高帧率，先从这里下手。
+7. **曝光时间直接决定帧率上限**：现在 `exposure_time: 10000`（= 10ms）→ 相机最高约 **100fps**，
+   此时瓶颈在 **BPU 模型（~45fps，单帧 22ms）** 而不是曝光。以前写的 50000（50ms）会把相机
+   限制在 20fps，已改。曝光越短画面越暗（10ms 比 50ms 暗 2.3 档），环境光不足时要适当加 `gain`。
+   需要再提帧率先确认模型侧已经不再是瓶颈，再动曝光。
 8. **调试图不要开、限多少 fps**。JPEG 编码 1280×720 实测约 20ms/帧，跟着相机满帧率发的话
    单这一项就要占掉两个多核，图像回调会被拖垮。现在调试图已挪到独立线程并限速
    （`debug_max_fps`，默认 10fps）；调试完可以直接 `publish_debug_image:=false` 关掉。

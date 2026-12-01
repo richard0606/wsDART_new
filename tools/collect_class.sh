@@ -74,26 +74,29 @@ try:
     import onnxruntime as ort
 except ImportError:
     sys.exit("没装 onnxruntime，跳过模型校验（pip3 install onnxruntime）")
+# 与 params.yaml 的 model_path_cpu 保持一致（V-29：以前写的是旧名字 praysky_dart_*.onnx）
 M = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(out))),
-                 "src/yq_dart_aim/model/praysky_dart_576x768_cut.onnx")
+                 "src/yq_dart_aim/model/praysky_coord_576x768_cut.onnx")
 s = ort.InferenceSession(M, providers=["CPUExecutionProvider"])
 NAMES = ["s0_o0","s0_o2","s0_o3","s0_o4","s0_o5","s0_o6(前哨站)",
          "s1_o0","s1_o1","s1_o3","s1_o4","s1_o5","s1_o7(基地)"]
 hit, confs, sat = 0, [], 0.0
 hist = {}
+IN_W, IN_H = 768, 576
 for f in files:
     img = cv2.imread(f)
     if img is None:
         continue
     h, w = img.shape[:2]
-    a = 768 / 576
-    if w / h > a:
-        cw, ch = int(round(h * a)), h
-    else:
-        cw, ch = w, int(round(w / a))
-    x0, y0 = (w - cw) // 2, (h - ch) // 2
-    small = cv2.resize(img[y0:y0+ch, x0:x0+cw], (768, 576))
-    xin = cv2.cvtColor(small, cv2.COLOR_BGR2RGB).astype(np.float32).transpose(2, 0, 1)[None] / 255.
+    # 预处理与 src/model_detector.cpp::preprocess 完全一致（V-29）：
+    #   letterbox：scale = min(768/w, 576/h)，INTER_LINEAR 缩放，居中放置，四周填 114
+    #   以前这里是"中心裁 4:3 再 resize"，会把靠边的目标裁掉，和线上输入分布不一致
+    scale = min(IN_W / w, IN_H / h)
+    nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    pad_x, pad_y = (IN_W - nw) // 2, (IN_H - nh) // 2
+    canvas = np.full((IN_H, IN_W, 3), 114, dtype=np.uint8)
+    canvas[pad_y:pad_y + nh, pad_x:pad_x + nw] = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    xin = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32).transpose(2, 0, 1)[None] / 255.
     o = s.run(None, {s.get_inputs()[0].name: xin})[0][0]
     sc = o[:, 4:16].max(1)
     i = int(sc.argmax())
