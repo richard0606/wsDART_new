@@ -74,6 +74,15 @@ export ROS_LOG_DIR="/tmp"
 source /opt/ros/humble/setup.bash || { log "ERROR: failed to source humble setup"; exit 1; }
 source "$WORKING_DIR/install/setup.bash" || { log "ERROR: failed to source workspace setup"; exit 1; }
 
+# 可选额外 overlay（冒号分隔的 setup.bash 路径列表）：如雷达工作区，
+# 让 foxglove 能内省 livox_ros_driver2 等自定义消息；未设置或路径不存在则跳过。
+if [[ -n "${ROS_EXTRA_OVERLAYS:-}" ]]; then
+  IFS=':' read -r -a _overlays <<< "${ROS_EXTRA_OVERLAYS}"
+  for _ov in "${_overlays[@]}"; do
+    [[ -f "$_ov" ]] && source "$_ov"
+  done
+fi
+
 LAUNCH_PID=""
 
 function bringup() {
