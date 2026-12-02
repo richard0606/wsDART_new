@@ -8,5 +8,6 @@ float32 center_x              # 目标质心 X（crop 帧像素，未滤波原�
 float32 center_y              # 质心 Y
 float32 err_x                 # 本节点自算 X 误差（含偏移、未乘 p_err），调试用
 float32 err_y
+float32 send_err              # 本路若直连下位机会发送的 yaw 误差（err_x×p_err、死区后；融合前对照用）
 bool aimed                    # 本节点瞄准稳定判定
 string mode                   # "model" | "hsv"

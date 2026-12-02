@@ -1,4 +1,6 @@
-/hik_camera:
+# 顶层用 /** 通配：相机节点可能在根命名空间（legacy start/dual.launch）或
+# /tele、/wide 命名空间（unified.launch），固定键名会因 FQN 不匹配丢掉全部参数。
+/**:
   ros__parameters:
     camera_name: narrow_stereo
 

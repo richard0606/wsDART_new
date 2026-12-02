@@ -186,8 +186,12 @@ public:
         "/dart_debug/mask_compressed", 10);
     model_debug_compressed_pub_ = this->create_publisher<sensor_msgs::msg::CompressedImage>(
         "/model_debug/image_compressed", 10);
-    serial_pub_ = this->create_publisher<std_msgs::msg::Float32MultiArray>("/serial", 10);
-    serial_debug_pub_ = this->create_publisher<std_msgs::msg::String>("/serial_debug", 10);
+    // 串口镜像话题仅在直连模式（use_serial=true）创建；unified 下串口归 fusion
+    // 独占，不创建 publisher 让 /serial、/serial_debug 彻底从话题树消失。
+    if (this->get_parameter("use_serial").as_bool()) {
+      serial_pub_ = this->create_publisher<std_msgs::msg::Float32MultiArray>("/serial", 10);
+      serial_debug_pub_ = this->create_publisher<std_msgs::msg::String>("/serial_debug", 10);
+    }
     detection_pub_ = this->create_publisher<yq_dart_aim::msg::DartDetection>(
         getString("detection_topic"), 10);
     // 心跳：进程活着且执行器没卡死时每 HEARTBEAT_MS 发一帧，看门狗用它判断"活着但卡死"
@@ -1584,6 +1588,7 @@ private:
     // ── 5) 瞄准判定（V-15：按时间而不是按帧数，换帧率不改变时间语义）──
     yq_dart_aim::AimResult aim_result;
     bool aimed = false;
+    float send_err = 0.0f;  // 本路要下发的 yaw 误差（×p_err、死区后），随检测消息带出供融合前对照
     if (target.x >= 0) {
       aim_result = coord_calculator_.calculate(target, center_img, calc_params_);
 
@@ -1602,7 +1607,6 @@ private:
       aimed = aim_steady_active_ && steady_ms >= yq_dart_aim::AIM_STEADY_MS;
       const float aim_info = aimed ? 1.0f : 0.0f;
 
-      float send_err;
       if (aimed && std::abs(aim_result.err_x) < yq_dart_aim::AIM_DEAD_ZONE) {
         send_err = 0.0f;
       } else {
@@ -1643,6 +1647,7 @@ private:
       detection_msg.center_y = detection_msg.valid ? raw_center.y : 0.0f;
       detection_msg.err_x = detection_msg.valid ? static_cast<float>(aim_result.err_x) : 0.0f;
       detection_msg.err_y = detection_msg.valid ? static_cast<float>(aim_result.err_y) : 0.0f;
+      detection_msg.send_err = detection_msg.valid ? send_err : 0.0f;
       detection_msg.aimed = aimed;
       detection_msg.mode = model_mode ? "model" : "hsv";
       detection_pub_->publish(detection_msg);
@@ -1652,6 +1657,11 @@ private:
     // 仅 use_serial=true（单相机直连 MCU）时镜像串口状态；unified 架构下串口归
     // fusion 节点独占，/mcu_state、/serial_debug 由 fusion 发布，这里不再重复。
     if (use_serial_.load()) {
+      // 运行期 false→true 切换时懒创建镜像话题（启动时未创建）
+      if (!serial_pub_) {
+        serial_pub_ = this->create_publisher<std_msgs::msg::Float32MultiArray>("/serial", 10);
+        serial_debug_pub_ = this->create_publisher<std_msgs::msg::String>("/serial_debug", 10);
+      }
       std_msgs::msg::Float32MultiArray serial_msg;
       // 保持 3 个元素（target, dart, encoder），下游 Foxglove 布局/tune.py 按此解析；
       // "是否在 500ms 内收到过包"看 STATUS 的 serial_connected

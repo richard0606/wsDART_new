@@ -75,9 +75,13 @@ dart_fusion_node:
     # 无 MCU 提示时的兜底目标：0=不瞄准 1=前哨站 2=基地（与 aim 节点语义一致）
     default_target: 2
 
-    # ─────────── 调试（无订阅者时零编码零带宽）───────────
+    # ─────────── 调试（融合层默认只出数值，不出图）───────────
+    # 融合结果看 /fusion/tx：data[0]=yaw 偏移（已乘 p_err，与下发 MCU 完全一致），
+    # data[1]=锁定标志； richer 状态看 /fusion/status。图像验证用两路各自的调试图。
+    # 需要融合叠加图时：ros2 param set /dart_fusion_node publish_debug_image true
     debug_max_fps: 10
-    publish_debug_image: true
+    publish_debug_image: false
+    debug_image_topic: /tele/image_raw/jpeg
 
     # crop 帧尺寸：检测消息里的 center 就在这个坐标系，融合中心 = crop/2
     crop_width: 1280

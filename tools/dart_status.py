@@ -160,7 +160,7 @@ def build_suggestions(facts: Mapping[str, Any]) -> List[str]:
     if wide_count and wide_fps is not None and wide_fps < FPS_OK:
         low_lanes.append(f"短焦 {wide_fps:.1f}fps")
     if low_lanes:
-        add("帧率偏低（" + "、".join(low_lanes) + "）：先别在 Foxglove 订 /image_raw 和 /wide/image_raw 原图；再查曝光时间、USB 带宽和 CPU/GPU 占用。")
+        add("帧率偏低（" + "、".join(low_lanes) + "）：先别在 Foxglove 订 /tele/image_raw 和 /wide/image_raw 原图；再查曝光时间、USB 带宽和 CPU/GPU 占用。")
 
     if status_received and (tele_count == 0 or wide_count == 0):
         add("有一路检测没收到：用 ros2 node list 确认 dart_aim_node / dart_aim_wide 都在，并检查对应相机 JPEG 话题有没有出流。")

@@ -30,6 +30,10 @@ NODE_MISS_MAX=${NODE_MISS_MAX:-2}
 NODE_MISS=0
 # 启动宽限期：整套（6 节点 + 模型加载）冷启动可达 15s+，期间不做判活
 STARTUP_GRACE=${STARTUP_GRACE:-20}
+# 判活话题可覆盖：unified 架构下长焦话题在 /tele/ 命名空间（drop-in 设置）；
+# 默认值保持单相机 legacy 启动（start/dual.launch）行为不变。
+HEARTBEAT_TOPIC=${HEARTBEAT_TOPIC:-/dart_aim/heartbeat}
+IMAGE_ALIVE_TOPIC=${IMAGE_ALIVE_TOPIC:-/image_raw/jpeg}
 # 默认值保持单相机行为不变；只有显式设置环境变量时才覆盖。
 if [[ -n "${MONITORED_NODES:-}" ]]; then
   IFS=' ' read -r -a MONITORED_NODES <<< "${MONITORED_NODES}"
@@ -205,31 +209,31 @@ function check_stack() {
   NODE_MISS=0
 
   echo "- Check heartbeat"
-  if topic_alive /dart_aim/heartbeat "$HB_TIMEOUT"; then
+  if topic_alive "$HEARTBEAT_TOPIC" "$HB_TIMEOUT"; then
     HB_MISS=0
   else
     HB_MISS=$((HB_MISS + 1))
     if [ "$HB_MISS" -ge "$HB_MISS_MAX" ]; then
-      log "WARN: /dart_aim/heartbeat lost x$HB_MISS (executor stuck?), restarting all nodes"
+      log "WARN: $HEARTBEAT_TOPIC lost x$HB_MISS (executor stuck?), restarting all nodes"
       restart
       HB_MISS=0
       JPEG_MISS=0
       return
     fi
-    log "WARN: /dart_aim/heartbeat missed ($HB_MISS/$HB_MISS_MAX), retry next cycle"
+    log "WARN: $HEARTBEAT_TOPIC missed ($HB_MISS/$HB_MISS_MAX), retry next cycle"
   fi
-  if topic_alive /image_raw/jpeg "$HB_TIMEOUT"; then
+  if topic_alive "$IMAGE_ALIVE_TOPIC" "$HB_TIMEOUT"; then
     JPEG_MISS=0
   else
     JPEG_MISS=$((JPEG_MISS + 1))
     if [ "$JPEG_MISS" -ge "$HB_MISS_MAX" ]; then
-      log "WARN: /image_raw/jpeg lost x$JPEG_MISS (camera stuck?), restarting all nodes"
+      log "WARN: $IMAGE_ALIVE_TOPIC lost x$JPEG_MISS (camera stuck?), restarting all nodes"
       restart
       HB_MISS=0
       JPEG_MISS=0
       return
     fi
-    log "WARN: /image_raw/jpeg missed ($JPEG_MISS/$HB_MISS_MAX), retry next cycle"
+    log "WARN: $IMAGE_ALIVE_TOPIC missed ($JPEG_MISS/$HB_MISS_MAX), retry next cycle"
   fi
 }
 

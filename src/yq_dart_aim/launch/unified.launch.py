@@ -1,7 +1,7 @@
 """双相机融合启动：两路相机 + 两路算法 + 融合节点（串口唯一所有者）。
 
 架构契约见 docs/dual_fusion_contract.md，本文件不改变话题/参数约定：
-  长焦相机  hik_camera        根命名空间  serial=DA6038614  -> /image_raw、/image_raw/jpeg
+  长焦相机  /tele/hik_camera  命名空间 tele  serial=DA6038614  -> /tele/image_raw、/tele/image_raw/jpeg
   短焦相机  hik_camera_wide   /wide        serial=DA6038615  -> /wide/image_raw、/wide/image_raw/jpeg
   长焦算法  dart_aim_node     根命名空间  发布 /tele/detection（use_serial=false）
   短焦算法  dart_aim_wide     根命名空间  发布 /wide/detection（use_serial=false）
@@ -107,6 +107,10 @@ def generate_launch_description():
     tele_aim_override = {
         'use_serial': ParameterValue(False, value_type=bool),
         'detection_topic': '/tele/detection',
+        'image_topic': '/tele/image_raw',
+        'image_topic_compressed': '/tele/image_raw/jpeg',
+        # 联动调参指向新 FQN（相机参数 GET/SET 与 SAVE 写回的目标）
+        'camera_node': '/tele/hik_camera',
     }
     wide_aim_override = {
         'use_serial': ParameterValue(False, value_type=bool),
@@ -148,11 +152,14 @@ def generate_launch_description():
         # P 核留给长焦主回调与推理。改核列表直接改下方 prefix 字符串（置 '' 即禁用）。
         # 注意：launch 的 prefix 必须用字符串形式（列表形式会被拼接成单个 argv）。
 
-        # ==================== 长焦相机（根命名空间 /hik_camera）====================
+        # ==================== 长焦相机（/tele/hik_camera）====================
+        # 命名空间 tele：话题 /tele/image_raw、/tele/image_raw/jpeg、/tele/camera_info，
+        # 与短焦 /wide/* 对称，foxglove 里一眼可辨。
         Node(
             package='hik_camera',
             executable='hik_camera_node',
             name='hik_camera',
+            namespace='tele',
             prefix='taskset -c 8-15',
             output='screen',
             emulate_tty=True,
@@ -203,6 +210,18 @@ def generate_launch_description():
                 aim_profile,
                 *_overlay(aim_runtime),
                 tele_aim_override,
+            ],
+            # 长焦 aim 的绝对名调试话题同样 remap 到 /tele/ 下，与短焦 /wide/ 对称
+            remappings=[
+                ('/dart_debug', '/tele/dart_debug'),
+                ('/dart_debug/image_compressed', '/tele/dart_debug/image_compressed'),
+                ('/dart_debug/mask_compressed', '/tele/dart_debug/mask_compressed'),
+                ('/model_debug/image_compressed', '/tele/model_debug/image_compressed'),
+                ('/serial', '/tele/serial'),
+                ('/serial_debug', '/tele/serial_debug'),
+                ('/dart_aim/heartbeat', '/tele/dart_aim/heartbeat'),
+                ('/debug_record/image_compressed', '/tele/debug_record/image_compressed'),
+                ('/debug_record/mask_compressed', '/tele/debug_record/mask_compressed'),
             ],
             output='screen',
         ),

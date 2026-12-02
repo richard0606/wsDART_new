@@ -128,17 +128,17 @@ public:
             "wide/detection", 10, [this](msg::DartDetection::SharedPtr m) {
                 onDetection(std::move(m), wide_latest_);
             });
-        image_sub_ = create_subscription<sensor_msgs::msg::CompressedImage>(
-            "image_raw/jpeg", rclcpp::QoS(rclcpp::SensorDataQoS().keep_last(1)),
-            [this](sensor_msgs::msg::CompressedImage::SharedPtr m) { onDebugImage(std::move(m)); });
+        // 调试图默认关：不创建订阅/发布，话题树里干脆没有 /fusion/debug_image；
+        // param set publish_debug_image true 时懒创建（见 onParamChange）。
+        if (publish_debug_image_.load()) {
+            enableDebugImage();
+        }
 
         mcu_pub_ = create_publisher<msg::McuState>("mcu_state", 10);
         status_pub_ = create_publisher<msg::DartFusionStatus>("fusion/status", 10);
         // 注意：/serial 已被现有 dart_aim_node 占用（MCU 状态镜像），融合 TX 镜像走 /fusion/tx
         tx_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>("fusion/tx", 10);
         serial_debug_pub_ = create_publisher<std_msgs::msg::String>("serial_debug", 10);
-        debug_image_pub_ =
-            create_publisher<sensor_msgs::msg::CompressedImage>("fusion/debug_image", 10);
         heartbeat_pub_ = create_publisher<std_msgs::msg::Header>("dart_fusion/heartbeat", 10);
 
         // 模式切换客户端（只在相机清点变化、debounce 后调用）
@@ -229,7 +229,10 @@ private:
         default_target_.store(clampTargetId(declare_parameter<int>("default_target", 2)));
 
         debug_max_fps_.store(std::max(1, static_cast<int>(declare_parameter<int>("debug_max_fps", 10))));
-        publish_debug_image_.store(declare_parameter<bool>("publish_debug_image", true));
+        // 融合调试图默认关：融合层只需要数值（/fusion/tx 的 yaw 偏移 + 锁定标志），
+        // 图像验证用两路各自的调试图；需要时 param set 打开。
+        publish_debug_image_.store(declare_parameter<bool>("publish_debug_image", false));
+        debug_image_topic_ = declare_parameter<std::string>("debug_image_topic", "/tele/image_raw/jpeg");
 
         crop_width_.store(std::max(1, static_cast<int>(declare_parameter<int>("crop_width", 1280))));
         crop_height_.store(std::max(1, static_cast<int>(declare_parameter<int>("crop_height", 720))));
@@ -295,6 +298,13 @@ private:
                 debug_max_fps_.store(std::max(1, static_cast<int>(p.as_int())));
             } else if (name == "publish_debug_image") {
                 publish_debug_image_.store(p.as_bool());
+                if (p.as_bool()) {
+                    enableDebugImage();
+                } else {
+                    // 关掉即撤订阅/发布：停止收流，话题从图里消失
+                    image_sub_.reset();
+                    debug_image_pub_.reset();
+                }
             } else if (name == "crop_width") {
                 crop_width_.store(std::max(1, static_cast<int>(p.as_int())));
             } else if (name == "crop_height") {
@@ -839,6 +849,18 @@ private:
     }
 
     // ==================== 调试图 ====================
+    void enableDebugImage() {
+        if (!debug_image_pub_) {
+            debug_image_pub_ =
+                create_publisher<sensor_msgs::msg::CompressedImage>("fusion/debug_image", 10);
+        }
+        if (!image_sub_) {
+            image_sub_ = create_subscription<sensor_msgs::msg::CompressedImage>(
+                debug_image_topic_, rclcpp::QoS(rclcpp::SensorDataQoS().keep_last(1)),
+                [this](sensor_msgs::msg::CompressedImage::SharedPtr m) { onDebugImage(std::move(m)); });
+        }
+    }
+
     void onDebugImage(sensor_msgs::msg::CompressedImage::SharedPtr msg) {
         if (!publish_debug_image_.load()) return;
         // 无订阅者不解码不编码：省 CPU 与带宽（foxglove 没开面板时零开销）
@@ -983,7 +1005,8 @@ private:
     std::atomic<double> lock_exit_max_px_{18.0};
     std::atomic<int> default_target_{2};
     std::atomic<int> debug_max_fps_{10};
-    std::atomic<bool> publish_debug_image_{true};
+    std::atomic<bool> publish_debug_image_{false};
+    std::string debug_image_topic_;
     std::atomic<int> crop_width_{1280};
     std::atomic<int> crop_height_{720};
     std::mutex serial_cfg_mutex_;
