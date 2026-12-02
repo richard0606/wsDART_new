@@ -353,6 +353,21 @@ private:
         const FusionLaneInput wide_in{wide.valid, wide.valid, wide.stamp_s};
         FusionDecision decision = arbiter_.step(now_s, tele_in, wide_in);
 
+        // 仲裁源完成切换（过了滞回）时重置 KF 与去重状态：旧状态可能与幸存源
+        // 显著分歧（映射误差/目标跳变），χ² 门会永久拒收新量测导致容错输出陈旧；
+        // 重置后由当前参与源的首帧量测重新初始化。
+        if (decision.changed &&
+            (decision.mode == FusionMode::kDualFused ||
+             decision.mode == FusionMode::kSingleTele ||
+             decision.mode == FusionMode::kSingleWide)) {
+            kf_x_.clear();
+            kf_y_.clear();
+            tele_last_kf_stamp_ = 0.0;
+            wide_last_kf_stamp_ = 0.0;
+            tele_last_kf_x_ = tele_last_kf_y_ = -1.0f;
+            wide_last_kf_x_ = wide_last_kf_y_ = -1.0f;
+        }
+
         kf_x_.predict(dt);
         kf_y_.predict(dt);
 
@@ -600,6 +615,11 @@ private:
             const std::string vid = toLowerAscii(readSysfsText(it->path() / "idVendor"));
             const std::string pid = toLowerAscii(readSysfsText(it->path() / "idProduct"));
             if (vid != "2bdf" || pid != "0001") continue;
+
+            // 逻辑断开（authorized=0，软件拔线/USB 守护）时 sysfs 目录仍在，
+            // 但设备已不可用，必须按「未清点到」处理；物理拔出则目录消失天然不计。
+            const std::string authorized = readSysfsText(it->path() / "authorized");
+            if (!authorized.empty() && authorized != "1") continue;
 
             const std::string serial = readSysfsText(it->path() / "serial");
             if (serial.empty()) continue;
