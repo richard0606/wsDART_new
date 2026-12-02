@@ -53,14 +53,21 @@ dart_fusion_node:
     kf_r_wide: 4.0
     gate_chi2: 9.0
 
-    # ─────────── 锁定状态机（aim_information 何时发 1）───────────
-    # 进入：|err| < lock_enter_px 且 |KF速度| < lock_vel_px_s 持续 lock_steady_ms；
-    # 退出：|err| > lock_exit_px 或 |速度| > 2×lock_vel_px_s（滞回防边界抖动）；
-    # COASTING/NO_DATA/源切换立即解锁。阈值按当前主用帧像素计（单相机=该相机帧）。
-    lock_enter_px: 1.5
-    lock_exit_px: 3.0
-    lock_vel_px_s: 30.0
-    lock_steady_ms: 150
+    # ─────────── 锁定状态机（aim_information=1 = 发射许可）───────────
+    # 语义：收敛稳定 + 在发射容差内，不是必须压到某个像素精度。
+    # 正常段：|err| < lock_enter_px 且 |KF速度| < lock_vel_px_s 持续 lock_steady_ms；
+    # 放宽段：连续跟踪满 aim_relax_after_ms 后容差放宽到 lock_enter_max_px、速度门限×2，
+    #         稳态误差/机械回差压不进小阈值时也能最终发射（不死等）；
+    # 退出：|err| > 当前段退出阈值 或 |速度| > 2×门限（滞回防抖）；
+    # NO_DATA/源切换解锁并重置跟踪计时；COASTING 短暂丢帧不重置。
+    # 阈值按当前主用帧像素计（单相机=该相机帧），全部可 ros2 param set 热调。
+    lock_enter_px: 5.0
+    lock_exit_px: 9.0
+    lock_vel_px_s: 80.0
+    lock_steady_ms: 200
+    aim_relax_after_ms: 2500
+    lock_enter_max_px: 12.0
+    lock_exit_max_px: 18.0
     # 已锁定且 |err| < 死区 → 下发 0，冻结云台防猎振
     lock_deadzone_px: 0.5
 

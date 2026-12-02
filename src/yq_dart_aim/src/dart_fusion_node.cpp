@@ -213,12 +213,17 @@ private:
         kf_r_wide_.store(declare_parameter<double>("kf_r_wide", 4.0));
         gate_chi2_.store(declare_parameter<double>("gate_chi2", 9.0));
 
-        // 锁定状态机（aim_information=1 的条件）：误差小 + 速度低 + 持续 + 滞回
-        lock_enter_px_.store(declare_parameter<double>("lock_enter_px", 1.5));
-        lock_exit_px_.store(declare_parameter<double>("lock_exit_px", 3.0));
-        lock_vel_px_s_.store(declare_parameter<double>("lock_vel_px_s", 30.0));
-        lock_steady_ms_.store(declare_parameter<int>("lock_steady_ms", 150));
+        // 锁定状态机（aim_information=1 = 发射许可）：语义是「收敛稳定 + 在发射容差内」，
+        // 不是「必须压到某个像素精度」；持续跟踪超时后逐级放宽容差，保证最终能发射。
+        lock_enter_px_.store(declare_parameter<double>("lock_enter_px", 5.0));
+        lock_exit_px_.store(declare_parameter<double>("lock_exit_px", 9.0));
+        lock_vel_px_s_.store(declare_parameter<double>("lock_vel_px_s", 80.0));
+        lock_steady_ms_.store(declare_parameter<int>("lock_steady_ms", 200));
         lock_deadzone_px_.store(declare_parameter<double>("lock_deadzone_px", 0.5));
+        // 放宽段：连续跟踪满 aim_relax_after_ms 后，容差/速度门限放宽，避免稳态误差卡死永不发射
+        aim_relax_after_ms_.store(declare_parameter<int>("aim_relax_after_ms", 2500));
+        lock_enter_max_px_.store(declare_parameter<double>("lock_enter_max_px", 12.0));
+        lock_exit_max_px_.store(declare_parameter<double>("lock_exit_max_px", 18.0));
 
         tele_serial_ = declare_parameter<std::string>("tele_serial", "DA6038614");
         wide_serial_ = declare_parameter<std::string>("wide_serial", "DA6038615");
@@ -281,6 +286,12 @@ private:
                 lock_steady_ms_.store(std::max(0, static_cast<int>(p.as_int())));
             } else if (name == "lock_deadzone_px") {
                 lock_deadzone_px_.store(std::max(0.0, p.as_double()));
+            } else if (name == "aim_relax_after_ms") {
+                aim_relax_after_ms_.store(std::max(0, static_cast<int>(p.as_int())));
+            } else if (name == "lock_enter_max_px") {
+                lock_enter_max_px_.store(std::max(0.0, p.as_double()));
+            } else if (name == "lock_exit_max_px") {
+                lock_exit_max_px_.store(std::max(0.0, p.as_double()));
             } else if (name == "default_target") {
                 default_target_.store(clampTargetId(static_cast<int>(p.as_int())));
             } else if (name == "debug_max_fps") {
@@ -395,6 +406,7 @@ private:
             kf_y_.clear();
             locked_ = false;
             aim_steady_active_ = false;
+            tracking_active_ = false;  // 源切换：跟踪计时重置
             tele_last_kf_stamp_ = 0.0;
             wide_last_kf_stamp_ = 0.0;
             tele_last_kf_x_ = tele_last_kf_y_ = -1.0f;
@@ -474,6 +486,7 @@ private:
             // NO_DATA：send(0, 0)，并清空 KF，恢复后从首帧量测重新起步
             aim_steady_active_ = false;
             locked_ = false;
+            tracking_active_ = false;  // 目标丢失：跟踪计时重置
             kf_x_.clear();
             kf_y_.clear();
             tele_last_kf_stamp_ = 0.0;
@@ -527,16 +540,30 @@ private:
                 locked_ = false;
                 send_err = 0.0f;
             } else {
-                // ── 锁定状态机：什么时候发 aim_information=1 ──
-                // 进入：|err| < lock_enter_px 且 |KF速度| < lock_vel_px_s 持续 lock_steady_ms；
-                // 退出：|err| > lock_exit_px 或 |速度| > 2×阈值（滞回防边界抖动）；
-                // 数据失效（COASTING/NO_DATA/源切换）立即解锁。
-                // 速度门限利用 KF 速度状态：目标/云台还在动就不算锁定，
-                // 避免「扫过目标瞬间误差小」被误判为已瞄准。
+                // ── 锁定状态机：什么时候发 aim_information=1（发射许可）──
+                // 语义：收敛稳定 + 在发射容差内，而非必须压到某个像素精度。
+                // 正常段：|err| < lock_enter_px 且 |KF速度| < lock_vel_px_s 持续 lock_steady_ms；
+                // 放宽段：连续跟踪满 aim_relax_after_ms 后容差放宽到 lock_enter_max_px、
+                //         速度门限×2 —— 稳态误差/机械回差压不进小阈值时也能最终发射；
+                // 退出：|err| > 当前段退出阈值 或 |速度| > 2×门限（滞回防抖）；
+                // 速度门限保证「还在扫向目标」时不会一碰到目标就误判锁定；
+                // 数据失效（NO_DATA/源切换）解锁并重置跟踪计时，COASTING 短暂丢帧不重置。
+                if (!tracking_active_) {
+                    tracking_active_ = true;
+                    track_since_ = now_tp;
+                }
+                const auto track_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - track_since_)
+                        .count();
+                const bool relaxed = track_ms >= aim_relax_after_ms_.load();
+                locked_relaxed_ = relaxed;
+                const double enter_th = relaxed ? lock_enter_max_px_.load() : lock_enter_px_.load();
+                const double exit_th = relaxed ? lock_exit_max_px_.load() : lock_exit_px_.load();
                 const double vel = kf_x_.vx();
-                const double vel_th = lock_vel_px_s_.load();
+                const double vel_th =
+                    relaxed ? 2.0 * lock_vel_px_s_.load() : lock_vel_px_s_.load();
                 if (!locked_) {
-                    if (std::abs(err_x_raw) < lock_enter_px_.load() && std::abs(vel) < vel_th) {
+                    if (std::abs(err_x_raw) < enter_th && std::abs(vel) < vel_th) {
                         if (!aim_steady_active_) {
                             aim_steady_active_ = true;
                             aim_steady_since_ = now_tp;
@@ -549,8 +576,7 @@ private:
                     } else {
                         aim_steady_active_ = false;
                     }
-                } else if (std::abs(err_x_raw) > lock_exit_px_.load() ||
-                           std::abs(vel) > 2.0 * vel_th) {
+                } else if (std::abs(err_x_raw) > exit_th || std::abs(vel) > 2.0 * vel_th) {
                     locked_ = false;
                     aim_steady_active_ = false;
                 }
@@ -628,7 +654,8 @@ private:
             kf_x_.initialized() ? static_cast<float>(kf_x_.positionStd()) : 0.0f;
         status.innovation_tele = static_cast<float>(last_innovation_tele_);
         status.innovation_wide = static_cast<float>(last_innovation_wide_);
-        status.detail = decision.detail + (locked_ ? "｜已锁定" : "");
+        status.detail = decision.detail +
+                        (locked_ ? (locked_relaxed_ ? "｜已锁定(放宽)" : "｜已锁定") : "");
         status_pub_->publish(status);
     }
 
@@ -918,11 +945,14 @@ private:
     std::atomic<double> kf_r_tele_{4.0};
     std::atomic<double> kf_r_wide_{4.0};
     std::atomic<double> gate_chi2_{9.0};
-    std::atomic<double> lock_enter_px_{1.5};
-    std::atomic<double> lock_exit_px_{3.0};
-    std::atomic<double> lock_vel_px_s_{30.0};
-    std::atomic<int> lock_steady_ms_{150};
+    std::atomic<double> lock_enter_px_{5.0};
+    std::atomic<double> lock_exit_px_{9.0};
+    std::atomic<double> lock_vel_px_s_{80.0};
+    std::atomic<int> lock_steady_ms_{200};
     std::atomic<double> lock_deadzone_px_{0.5};
+    std::atomic<int> aim_relax_after_ms_{2500};
+    std::atomic<double> lock_enter_max_px_{12.0};
+    std::atomic<double> lock_exit_max_px_{18.0};
     std::atomic<int> default_target_{2};
     std::atomic<int> debug_max_fps_{10};
     std::atomic<bool> publish_debug_image_{true};
@@ -935,6 +965,9 @@ private:
     // 运行状态
     double last_kf_time_s_ = 0.0;
     bool locked_ = false;  // 锁定状态机输出（aim_information=1）
+    bool locked_relaxed_ = false;  // 当前是否处于放宽段（调试状态用）
+    bool tracking_active_ = false;  // 连续跟踪计时（放宽段依据，丢失/源切换重置）
+    std::chrono::steady_clock::time_point track_since_{};
     bool aim_steady_active_ = false;
     std::chrono::steady_clock::time_point aim_steady_since_{};
     int current_dart_id_ = 0;
