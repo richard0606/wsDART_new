@@ -127,6 +127,8 @@ const std::vector<ParamMeta> kParams = {
      "仅 image_topic_compressed 为空时生效", DART, "/image_raw", F},
     {"image_topic_compressed", ParamType::kString, 0, 0, "JPEG 图像话题", "system",
      "相机端直出 JPEG；留空则退回订阅 raw", DART, "/image_raw/jpeg", F},
+    {"camera_node", ParamType::kString, 0, 0, "相机节点名", "system",
+     "联动调参的相机节点 FQN；双相机短焦实例设 /wide/hik_camera_wide；改后需重启", DART, "/hik_camera", F},
 };
 
 #undef T

@@ -11,10 +11,24 @@
 #       确认退出后才重新 bringup（否则旧 hik_camera 还握着相机，新节点 open 失败再重启一轮）。
 #
 # 环境变量：TIMEOUT(轮询秒,默认5) LAUNCH_FILE OUTPUT_FILE BAG_DIR WORKSPACE_DIR DART_CONFIG_DIR
+#   MONITORED_NODES / MONITORED_EXES：空格分隔的节点名/可执行名列表，可覆盖默认单相机配置。
+#   双相机示例：
+#     MONITORED_NODES="dart_aim_node dart_aim_wide hik_camera /wide/hik_camera_wide"
+#     MONITORED_EXES="dart_aim_node dart_aim_node hik_camera_node hik_camera_node"
+#   节点名既可写短名（hik_camera_wide），也可写 FQN（/wide/hik_camera_wide）。
 
 TIMEOUT=${TIMEOUT:-5}
-MONITORED_NODES=("dart_aim_node" "hik_camera")
-MONITORED_EXES=("dart_aim_node" "hik_camera_node")
+# 默认值保持单相机行为不变；只有显式设置环境变量时才覆盖。
+if [[ -n "${MONITORED_NODES:-}" ]]; then
+  IFS=' ' read -r -a MONITORED_NODES <<< "${MONITORED_NODES}"
+else
+  MONITORED_NODES=("dart_aim_node" "hik_camera")
+fi
+if [[ -n "${MONITORED_EXES:-}" ]]; then
+  IFS=' ' read -r -a MONITORED_EXES <<< "${MONITORED_EXES}"
+else
+  MONITORED_EXES=("dart_aim_node" "hik_camera_node")
+fi
 LAUNCH_FILE=${LAUNCH_FILE:-"yq_dart_aim start.launch.py"}
 STOP_WAIT_SECS=${STOP_WAIT_SECS:-8}
 
@@ -120,7 +134,9 @@ function restart() {
 function is_node_running() {
   local node_name="$1"
   local exe_name="$2"
-  if timeout 5 ros2 node list --no-daemon 2>/dev/null | grep -Eq "^/${node_name}$|^${node_name}$"; then
+  # (^|/)name$ 同时匹配根节点 /hik_camera 和带命名空间的 /wide/hik_camera_wide；
+  # 若传入的就是 FQN（/wide/hik_camera_wide），字面量也能命中。
+  if timeout 5 ros2 node list --no-daemon 2>/dev/null | grep -Eq "(^|/)${node_name}$"; then
     return 0
   fi
   if [ -n "$exe_name" ] && pgrep -x "$exe_name" >/dev/null 2>&1; then

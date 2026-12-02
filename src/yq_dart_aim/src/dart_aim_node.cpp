@@ -155,15 +155,17 @@ std::string trimStr(const std::string& s) {
 // 参数值读取：参数可能被 yaml 整数字面量声明成 INTEGER（注册表要求 double）或反过来，
 // 直接 as_double()/as_int() 遇到类型不符会抛 ParameterTypeException 把回调炸掉，这里统一容错
 int64_t paramAsInt(const rclcpp::Parameter& p) {
-    if (p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) return paramAsInt(p);
-    return static_cast<int64_t>(std::llround(paramAsDouble(p)));
+    if (p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) {
+        return static_cast<int64_t>(std::llround(p.as_double()));
+    }
+    return p.as_int();  // 类型不是 INTEGER/DOUBLE 时抛 ParameterTypeException，明确报错
 }
 double paramAsDouble(const rclcpp::Parameter& p) {
-    if (p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) return paramAsDouble(p);
-    return static_cast<double>(paramAsInt(p));
+    if (p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) {
+        return static_cast<double>(p.as_int());
+    }
+    return p.as_double();
 }
-
-constexpr const char* kNodeSection = "dart_aim_node";
 
 }  // namespace
 
@@ -291,12 +293,14 @@ public:
                    port.c_str(), mcu_port.c_str());
       return;
     }
-    // 相机参数在 hik_camera 节点上：1Hz 异步拉取进缓存（见 camSyncTick），
+    // 相机参数在相机节点上：1Hz 异步拉取进缓存（见 camSyncTick），
     // SET 走异步服务调用 + 回调补答应答（见 remoteSet）。全程不在执行器线程里等任何东西。
+    // camera_node 指定联动的相机节点 FQN（双相机时短焦实例指向 /wide/hik_camera_wide）。
+    camera_node_ = this->get_parameter("camera_node").as_string();
     cam_get_client_ = this->create_client<rcl_interfaces::srv::GetParameters>(
-        "/hik_camera/get_parameters");
+        camera_node_ + "/get_parameters");
     cam_set_client_ = this->create_client<rcl_interfaces::srv::SetParameters>(
-        "/hik_camera/set_parameters");
+        camera_node_ + "/set_parameters");
     cam_sync_timer_ = this->create_wall_timer(std::chrono::milliseconds(1000),
                                               [this]() { camSyncTick(); });
 
@@ -423,7 +427,7 @@ public:
       if (waited > 1500) {
         remote_pending_.store(false);
         tuner_.pushReply("{\"ok\":false,\"name\":\"" + yq_dart_aim::jsonEscape(remote_pending_name_) +
-                         "\",\"error\":\"相机节点(/hik_camera)响应超时\"}");
+                         "\",\"error\":\"相机节点(" + camera_node_ + ")响应超时\"}");
         remote_pending_name_.clear();
         RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
                              "相机参数 SET 超时（%.1fs），已放弃等待", waited / 1000.0);
@@ -502,7 +506,7 @@ public:
   bool remoteSet(const std::string& name, const ParamValue& v, ParamType /*type*/, std::string* err,
                  bool* deferred) {
     if (!cam_set_client_ || !cam_set_client_->service_is_ready()) {
-      *err = "相机节点(/hik_camera)不可达";
+      *err = "相机节点(" + camera_node_ + ")不可达";
       return false;
     }
     if (remote_pending_.load()) {
@@ -538,7 +542,7 @@ public:
                     "\"}";
           } else {
             reply = "{\"ok\":true," + name_field + ",\"value\":" + value_json +
-                    ",\"node\":\"hik_camera\"}";
+                    ",\"node\":\"" + camera_node_ + "\"}";
           }
           remote_pending_.store(false);
           tuner_.pushReply(reply);
@@ -578,9 +582,9 @@ public:
       ParamValue v;
       if (!tunerGet(meta.name, &v)) {
         if (meta.owner == yq_dart_aim::ParamOwner::kHikCamera) {
-          failed.push_back(meta.name + ": 相机节点不可达，未保存");
+          failed.push_back(std::string(meta.name) + ": 相机节点不可达，未保存");
         } else {
-          failed.push_back(meta.name + ": 读取失败，未保存");
+          failed.push_back(std::string(meta.name) + ": 读取失败，未保存");
         }
         continue;
       }
@@ -599,7 +603,7 @@ public:
     };
     std::string e1;
     const bool dart_written =
-        yq_dart_aim::writeYamlFile(runtimeYamlPath(), kNodeSection, header, dart_items, &e1);
+        yq_dart_aim::writeYamlFile(runtimeYamlPath(), this->get_name(), header, dart_items, &e1);
     if (!dart_written) {
       failed.push_back("params_runtime.yaml: " + e1);
     }
@@ -609,7 +613,7 @@ public:
           "由 hik_camera.launch.py 叠加在 camera_params.yaml 之后；删除即可恢复默认值",
       };
       std::string e2;
-      if (!yq_dart_aim::writeYamlFile(cameraRuntimeYamlPath(), "hik_camera", cam_header, cam_items,
+      if (!yq_dart_aim::writeYamlFile(cameraRuntimeYamlPath(), camera_node_, cam_header, cam_items,
                                       &e2)) {
         failed.push_back("camera_params_runtime.yaml: " + e2);
       }
@@ -787,7 +791,8 @@ private:
     for (const auto& meta : yq_dart_aim::paramRegistry()) {
       if (this->has_parameter(meta.name)) continue;
       this->declare_parameter(meta.name,
-                              parameterFromText(meta.name, meta.type, meta.def ? meta.def : ""));
+                              parameterFromText(meta.name, meta.type, meta.def ? meta.def : "")
+                                  .get_parameter_value());
     }
     // 偏移查找表
     for (int t = 0; t < 3; ++t) {
@@ -836,10 +841,7 @@ private:
     std::set<std::string> known;
     for (const auto& meta : yq_dart_aim::paramRegistry()) known.insert(meta.name);
     known.insert("use_sim_time");
-    for (const auto& name : this->list_parameters(
-             {rclcpp::ParameterType::PARAMETER_BOOL, rclcpp::ParameterType::PARAMETER_INTEGER,
-              rclcpp::ParameterType::PARAMETER_DOUBLE, rclcpp::ParameterType::PARAMETER_STRING})
-             .names) {
+    for (const auto& name : this->list_parameters({}, 0).names) {
       if (known.count(name) == 0) {
         RCLCPP_WARN(this->get_logger(),
                     "参数 '%s' 不在注册表里（yaml 键名拼错？），本节点不会使用它", name.c_str());
@@ -1774,6 +1776,7 @@ private:
   // 调参服务
   yq_dart_aim::ParamTuner tuner_;
   rclcpp::TimerBase::SharedPtr tuner_timer_;
+  std::string camera_node_;  // 联动调参的相机节点 FQN（camera_node 参数）
   rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedPtr cam_get_client_;
   rclcpp::Client<rcl_interfaces::srv::SetParameters>::SharedPtr cam_set_client_;
   rclcpp::TimerBase::SharedPtr cam_sync_timer_;

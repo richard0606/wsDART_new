@@ -90,6 +90,47 @@ static int opencvConvFor(enum MvGvspPixelType t) {
     }
 }
 
+// SDK 里的序列号/型号是定长 unsigned char 数组，不保证一定带结尾 '\0'。
+// 按数组容量截断后再转 std::string，避免匹配和日志时越界读。
+template <std::size_t N>
+static std::string fixedCharArrayToString(const unsigned char (&buf)[N]) {
+    std::size_t len = 0;
+    while (len < N && buf[len] != '\0') {
+        ++len;
+    }
+    return std::string(reinterpret_cast<const char*>(buf), len);
+}
+
+// 本仓库的 SDK 只有 stUsb3VInfo（USB2/USB3 相机共用这个结构），没有 stUsb2VInfo。
+// 其它传输层的序列号也一并提取，匹配失败时能完整打印实际枚举结果。
+static std::string deviceSerialNumber(const MV_CC_DEVICE_INFO* dev) {
+    if (dev == nullptr) return {};
+    if (dev->nTLayerType == MV_USB_DEVICE) {
+        return fixedCharArrayToString(dev->SpecialInfo.stUsb3VInfo.chSerialNumber);
+    }
+    if (dev->nTLayerType == MV_GIGE_DEVICE) {
+        return fixedCharArrayToString(dev->SpecialInfo.stGigEInfo.chSerialNumber);
+    }
+    if (dev->nTLayerType == MV_CAMERALINK_DEVICE) {
+        return fixedCharArrayToString(dev->SpecialInfo.stCamLInfo.chSerialNumber);
+    }
+    return {};
+}
+
+static std::string deviceModelName(const MV_CC_DEVICE_INFO* dev) {
+    if (dev == nullptr) return {};
+    if (dev->nTLayerType == MV_USB_DEVICE) {
+        return fixedCharArrayToString(dev->SpecialInfo.stUsb3VInfo.chModelName);
+    }
+    if (dev->nTLayerType == MV_GIGE_DEVICE) {
+        return fixedCharArrayToString(dev->SpecialInfo.stGigEInfo.chModelName);
+    }
+    if (dev->nTLayerType == MV_CAMERALINK_DEVICE) {
+        return fixedCharArrayToString(dev->SpecialInfo.stCamLInfo.chModelName);
+    }
+    return {};
+}
+
 class HikCameraNode : public rclcpp::Node {
 public:
     // 自动把 yaml 里出现的键声明成参数：camera_params.yaml 里的 image_raw.enable_pub_plugins
@@ -98,6 +139,11 @@ public:
         : Node("hik_camera",
                rclcpp::NodeOptions(options).automatically_declare_parameters_from_overrides(true)) {
         RCLCPP_INFO(this->get_logger(), "Starting HikCameraNode!");
+
+        // 选相机参数必须在 openCamera() 之前读取：非空时按序列号绑定，
+        // 空字符串保持旧行为（打开枚举到的第一台）。
+        serial_number_ =
+            declareOrGet("serial_number", rclcpp::ParameterValue(std::string(""))).get<std::string>();
 
         if (!openCamera()) {
             // 失败原因已经在 openCamera() 里打过了；这里只负责干净退出：
@@ -108,30 +154,38 @@ public:
         }
 
         // ---- 运行期可改 / 只读 参数 ----
-        use_sensor_data_qos_ = this->declare_parameter("use_sensor_data_qos", true);
+        use_sensor_data_qos_ =
+            declareOrGet("use_sensor_data_qos", rclcpp::ParameterValue(true)).get<bool>();
 
         {
             rcl_interfaces::msg::ParameterDescriptor d;
             d.description = "Bayer->BGR 转换后端: opencv(快,默认) / sdk(与旧行为一致,用于对照)";
-            const std::string backend = this->declare_parameter("demosaic_backend", std::string("opencv"), d);
+            const std::string backend =
+                declareOrGet("demosaic_backend", rclcpp::ParameterValue(std::string("opencv")), d)
+                    .get<std::string>();
             use_opencv_demosaic_ = (backend != "sdk");
 
             // OpenCV 的线程池是自旋等待的：整机上 dart_aim_node 已经吃掉 4~5 核，
             // 这里再开 8 个线程只会互相空转，把 %CPU 抬高而墙钟时间并不变好。
             // 所以限制成 1 线程：转换本来就只要几毫秒，省下的核留给推理。
             d.description = "OpenCV 去马赛克使用的线程数（0=用 OpenCV 默认）";
-            const int ocv_threads = this->declare_parameter("demosaic_threads", 1, d);
+            const int ocv_threads = static_cast<int>(
+                declareOrGet("demosaic_threads", rclcpp::ParameterValue(1), d).get<int64_t>());
             if (ocv_threads > 0) cv::setNumThreads(ocv_threads);
             RCLCPP_INFO(this->get_logger(), "Bayer->BGR 转换后端: %s, OpenCV 线程数: %d",
                         use_opencv_demosaic_ ? "opencv" : "sdk", cv::getNumThreads());
 
             d.description = "节点侧发布限速(fps)，0=不限（相机侧 acquisition_fps 已经限过一次）。"
                             "只给调试/弱网用；开启后用 0.9x 周期容忍，避免与相机周期拍频丢帧";
-            publish_fps_ = this->declare_parameter("publish_fps", 0, d);
+            publish_fps_ = static_cast<int>(
+                declareOrGet("publish_fps", rclcpp::ParameterValue(0), d).get<int64_t>());
             d.description = "相机采集帧率上限(fps)，0=不限制（相机能跑到 67~134fps，全发只会压垮 DDS）";
-            acquisition_fps_ = this->declare_parameter("acquisition_fps", 30.0, d);
+            acquisition_fps_ =
+                declareOrGet("acquisition_fps", rclcpp::ParameterValue(30.0), d).get<double>();
             d.description = "/image_raw/jpeg 的 JPEG 质量(1~100)，80 与 dart_aim 调试图一致，编码时间比 90 省约 1/3";
-            jpeg_quality_ = std::clamp(this->declare_parameter("jpeg_quality", 80, d), 1, 100);
+            const int64_t jpeg_quality =
+                declareOrGet("jpeg_quality", rclcpp::ParameterValue(80), d).get<int64_t>();
+            jpeg_quality_ = static_cast<int>(std::clamp<int64_t>(jpeg_quality, 1, 100));
         }
 
         // 显式设置分辨率与像素格式（必须在 StartGrabbing 之前）
@@ -193,28 +247,25 @@ public:
     }
 
 private:
+    // yaml/launch 传入的键会被 automatically_declare_parameters_from_overrides 预声明，
+    // 此时再调用 declare_parameter 会抛 ParameterAlreadyDeclaredException。
+    // 已声明则直接读取现有值，未声明时才用默认值声明。
+    //
+    // 已知取舍：参数被 overrides 预声明时拿不到这里传入的自定义 descriptor，
+    // 范围校验/描述会退化为默认值；与之前 has_parameter 守卫的行为一致，可接受。
+    rclcpp::ParameterValue declareOrGet(
+        const std::string& name, const rclcpp::ParameterValue& default_value,
+        const rcl_interfaces::msg::ParameterDescriptor& desc =
+            rcl_interfaces::msg::ParameterDescriptor()) {
+        if (this->has_parameter(name)) return this->get_parameter(name).get_parameter_value();
+        return this->declare_parameter(name, default_value, desc);
+    }
+
     // ==================== 相机打开 ====================
     bool openCamera() {
         MV_CC_DEVICE_INFO_LIST device_list{};
         nRet_ = MV_CC_EnumDevices(MV_GIGE_DEVICE | MV_USB_DEVICE, &device_list);
         RCLCPP_INFO(this->get_logger(), "Found camera count = %d", device_list.nDeviceNum);
-
-        // 打印相机型号：判断"转换能不能交给相机做"的关键前提。
-        // 单色机型只有 Bayer/Mono 输出是正常的；彩色机型只出 Bayer 则说明
-        // 它的 ISP 颜色通路没被启用或当前 SDK 版本访问不到。
-        // 注意必须先判 nDeviceNum：没有相机时 pDeviceInfo[0] 是未定义的，
-        // 直接解引用会读到野指针（之前这里就在判空之前访问了它）。
-        if (device_list.nDeviceNum > 0 && device_list.pDeviceInfo[0] != nullptr) {
-            const auto* dev = device_list.pDeviceInfo[0];
-            if (dev->nTLayerType == MV_USB_DEVICE) {
-                RCLCPP_INFO(this->get_logger(), "Camera(USB3): model='%s' vendor='%s'",
-                            dev->SpecialInfo.stUsb3VInfo.chModelName,
-                            dev->SpecialInfo.stUsb3VInfo.chVendorName);
-            } else {
-                RCLCPP_INFO(this->get_logger(), "Camera(model='%s')",
-                            dev->SpecialInfo.stGigEInfo.chModelName);
-            }
-        }
 
         while (device_list.nDeviceNum == 0 && rclcpp::ok()) {
             RCLCPP_ERROR(this->get_logger(), "No camera found!");
@@ -229,7 +280,36 @@ private:
             return false;
         }
 
-        if (MV_OK != MV_CC_CreateHandle(&camera_handle_, device_list.pDeviceInfo[0])) {
+        // 非空序列号：遍历全部设备精确匹配。空序列号：保持旧行为打开第一台。
+        const MV_CC_DEVICE_INFO* selected_device = nullptr;
+        std::string actual_serials;
+        for (unsigned int i = 0; i < device_list.nDeviceNum; ++i) {
+            const MV_CC_DEVICE_INFO* dev = device_list.pDeviceInfo[i];
+            const std::string serial = deviceSerialNumber(dev);
+            const std::string model = deviceModelName(dev);
+
+            if (!actual_serials.empty()) actual_serials += ", ";
+            actual_serials += "[" + std::to_string(i) + "] '" +
+                              (serial.empty() ? std::string("<无序列号>") : serial) + "' (";
+            actual_serials += model.empty() ? std::string("<未知型号>") : model;
+            actual_serials += ")";
+
+            if (serial_number_.empty()) {
+                if (i == 0) selected_device = dev;
+            } else if (dev != nullptr && dev->nTLayerType == MV_USB_DEVICE &&
+                       serial == serial_number_) {
+                selected_device = dev;
+            }
+        }
+
+        if (selected_device == nullptr) {
+            RCLCPP_FATAL(this->get_logger(),
+                         "serial_number='%s' 未匹配到相机；实际枚举到 %u 台，序列号: [%s]",
+                         serial_number_.c_str(), device_list.nDeviceNum, actual_serials.c_str());
+            return false;
+        }
+
+        if (MV_OK != MV_CC_CreateHandle(&camera_handle_, selected_device)) {
             RCLCPP_FATAL(this->get_logger(), "MV_CC_CreateHandle failed");
             camera_handle_ = nullptr;
             return false;
@@ -238,6 +318,12 @@ private:
             RCLCPP_FATAL(this->get_logger(), "MV_CC_OpenDevice failed (camera occupied?)");
             return false;
         }
+
+        // 打印实际选中的相机：型号用于判断相机 ISP 能力，序列号用于确认双相机绑定正确。
+        const std::string selected_serial = deviceSerialNumber(selected_device);
+        const std::string selected_model = deviceModelName(selected_device);
+        RCLCPP_INFO(this->get_logger(), "Camera opened: serial='%s' model='%s'",
+                    selected_serial.c_str(), selected_model.c_str());
         if (MV_OK != MV_CC_GetImageInfo(camera_handle_, &img_info_)) {
             RCLCPP_FATAL(this->get_logger(), "MV_CC_GetImageInfo failed");
             return false;
@@ -276,11 +362,14 @@ private:
 
     // ==================== 发布者（V-26：camera_info 尺寸校验）====================
     void setupPublishers() {
-        camera_name_ = this->declare_parameter("camera_name", "narrow_stereo");
+        camera_name_ = declareOrGet("camera_name", rclcpp::ParameterValue("narrow_stereo"))
+                           .get<std::string>();
         camera_info_manager_ =
             std::make_unique<camera_info_manager::CameraInfoManager>(this, camera_name_);
-        const auto camera_info_url = this->declare_parameter(
-            "camera_info_url", "package://hik_camera/config/camera_info.yaml");
+        const std::string camera_info_url =
+            declareOrGet("camera_info_url",
+                         rclcpp::ParameterValue("package://hik_camera/config/camera_info.yaml"))
+                .get<std::string>();
 
         camera_info_valid_ = false;
         if (camera_info_manager_->validateURL(camera_info_url)) {
@@ -302,10 +391,12 @@ private:
             RCLCPP_WARN(this->get_logger(), "Invalid camera info URL: %s", camera_info_url.c_str());
         }
 
-        const rmw_qos_profile_t qos =
+        const rmw_qos_profile_t qos_profile =
             use_sensor_data_qos_ ? rmw_qos_profile_sensor_data : rmw_qos_profile_default;
+        const rclcpp::QoS qos(rclcpp::QoSInitialization::from_rmw(qos_profile), qos_profile);
         if (camera_info_valid_) {
-            camera_pub_ = image_transport::create_camera_publisher(this, "image_raw", qos);
+            camera_pub_ =
+                image_transport::create_camera_publisher(this, "image_raw", qos.get_rmw_qos_profile());
             RCLCPP_INFO(this->get_logger(), "发布: /image_raw (+camera_info %ux%u) 与 /image_raw/jpeg",
                         camera_info_msg_.width, camera_info_msg_.height);
         } else {
@@ -327,9 +418,11 @@ private:
         rcl_interfaces::msg::ParameterDescriptor desc;
 
         desc.description = "图像宽度，0 = 使用相机支持的最大值";
-        const int cfg_width = this->declare_parameter("image_width", 0, desc);
+        const int cfg_width = static_cast<int>(
+            declareOrGet("image_width", rclcpp::ParameterValue(0), desc).get<int64_t>());
         desc.description = "图像高度，0 = 使用相机支持的最大值";
-        const int cfg_height = this->declare_parameter("image_height", 0, desc);
+        const int cfg_height = static_cast<int>(
+            declareOrGet("image_height", rclcpp::ParameterValue(0), desc).get<int64_t>());
         // ── ROI 上移：把「裁剪」交给相机做，而不是让 CPU 收到全幅再裁 ──
         // 下游 dart_aim_node 本来就只取中心 crop_height 行。以前这里是相机吐
         // 1280x1024 全幅，主机再裁成 1280x720，等于白白传了 304 行无用数据、
@@ -340,14 +433,18 @@ private:
         // ROI 坐标与原来的软裁剪完全一致（偏移量取偶数，保持 Bayer CFA 相位，
         // 已实测逐像素一致），所以标定好的偏移表和模型输入都不用重做。
         desc.description = "ROI 宽度，0 = 不限（用 image_width）";
-        const int roi_width = this->declare_parameter("roi_width", 0, desc);
+        const int roi_width = static_cast<int>(
+            declareOrGet("roi_width", rclcpp::ParameterValue(0), desc).get<int64_t>());
         desc.description =
             "ROI 高度，0 = 不限（用 image_height）。设成下游实际只用的高度即可省掉无用行的传输与去马赛克";
-        const int roi_height = this->declare_parameter("roi_height", 0, desc);
+        const int roi_height = static_cast<int>(
+            declareOrGet("roi_height", rclcpp::ParameterValue(0), desc).get<int64_t>());
         desc.description = "ROI 水平偏移(像素)，-1 = 自动居中";
-        const int roi_offset_x = this->declare_parameter("roi_offset_x", -1, desc);
+        const int roi_offset_x = static_cast<int>(
+            declareOrGet("roi_offset_x", rclcpp::ParameterValue(-1), desc).get<int64_t>());
         desc.description = "ROI 垂直偏移(像素)，-1 = 自动居中。会自动向下取偶数以保持 Bayer 相位";
-        const int roi_offset_y = this->declare_parameter("roi_offset_y", -1, desc);
+        const int roi_offset_y = static_cast<int>(
+            declareOrGet("roi_offset_y", rclcpp::ParameterValue(-1), desc).get<int64_t>());
 
         MVCC_INTVALUE width_range{};
         MVCC_INTVALUE height_range{};
@@ -408,7 +505,9 @@ private:
         }
 
         desc.description = "像素格式: RGB8 / BGR8";
-        const std::string fmt = this->declare_parameter("pixel_format", std::string("RGB8"), desc);
+        const std::string fmt =
+            declareOrGet("pixel_format", rclcpp::ParameterValue(std::string("RGB8")), desc)
+                .get<std::string>();
         if (fmt == "BGR8") {
             convert_param_.enDstPixelType = PixelType_Gvsp_BGR8_Packed;
             image_msg_.encoding = "bgr8";
@@ -508,7 +607,8 @@ private:
             } else {
                 RCLCPP_WARN(this->get_logger(), "Failed to read ExposureTime range");
             }
-            const int64_t exposure_time = this->declare_parameter("exposure_time", 10000, desc);
+            const int64_t exposure_time =
+                declareOrGet("exposure_time", rclcpp::ParameterValue(10000), desc).get<int64_t>();
             // 先关闭自动曝光：自动模式会随环境光拉长曝光（暗光下可到几十毫秒），
             // 帧率随之掉到 10~15fps，而且亮度漂移会让 HSV/模型检测不稳定。
             if (MV_OK != MV_CC_SetEnumValue(camera_handle_, "ExposureAuto",
@@ -533,16 +633,17 @@ private:
             // 改成回退 8.0（与 camera_params.yaml 的标定值一致）
             bool range_ok = MV_OK == MV_CC_GetFloatValue(camera_handle_, "Gain", &f_value);
             if (range_ok) {
-                desc.floating_range.resize(1);
-                desc.floating_range[0].from_value = f_value.fMin;
-                desc.floating_range[0].to_value = f_value.fMax;
+                desc.floating_point_range.resize(1);
+                desc.floating_point_range[0].from_value = f_value.fMin;
+                desc.floating_point_range[0].to_value = f_value.fMax;
             } else {
                 RCLCPP_WARN(this->get_logger(),
                             "Failed to read Gain range, default gain falls back to 8.0");
             }
             // 默认值固定 8.0（与 camera_params.yaml 的标定值一致）：以前用相机回读的
             // fCurValue 当默认，查询失败时就成了 0.0（画面偏暗），而且回读值取决于相机掉电前状态
-            const double gain = this->declare_parameter("gain", 8.0, desc);
+            const double gain =
+                declareOrGet("gain", rclcpp::ParameterValue(8.0), desc).get<double>();
             // 同样关闭自动增益，保证成像稳定、帧率不受环境光影响
             if (MV_OK != MV_CC_SetEnumValue(camera_handle_, "GainAuto", MV_GAIN_MODE_OFF)) {
                 RCLCPP_WARN(this->get_logger(), "Failed to disable GainAuto");
@@ -828,13 +929,7 @@ private:
         for (const char* suffix : {"enable_pub_plugins", "disable_pub_plugins"}) {
             known.insert(std::string("image_raw.") + suffix);
         }
-        for (const auto& name :
-             this->list_parameters({rclcpp::ParameterType::PARAMETER_BOOL,
-                                    rclcpp::ParameterType::PARAMETER_INTEGER,
-                                    rclcpp::ParameterType::PARAMETER_DOUBLE,
-                                    rclcpp::ParameterType::PARAMETER_STRING,
-                                    rclcpp::ParameterType::PARAMETER_STRING_ARRAY})
-                 .names) {
+        for (const auto& name : this->list_parameters({}, 0).names) {
             if (known.count(name) == 0) {
                 RCLCPP_WARN(this->get_logger(),
                             "参数 '%s' 不被本节点使用（yaml 键名拼错？）", name.c_str());
@@ -847,7 +942,7 @@ private:
         return {"use_sensor_data_qos", "demosaic_backend", "demosaic_threads", "publish_fps",
                 "acquisition_fps", "jpeg_quality", "image_width", "image_height", "roi_width",
                 "roi_height", "roi_offset_x", "roi_offset_y", "pixel_format", "camera_name",
-                "camera_info_url"};
+                "camera_info_url", "serial_number"};
     }
 
     // change CompressedImage to Image (we publish raw images, not compressed)
@@ -863,6 +958,7 @@ private:
     MV_CC_PIXEL_CONVERT_PARAM convert_param_{};
 
     std::string camera_name_;
+    std::string serial_number_;  // 空=打开枚举到的第一台；非空=按序列号选择
     std::unique_ptr<camera_info_manager::CameraInfoManager> camera_info_manager_;
     sensor_msgs::msg::CameraInfo camera_info_msg_;
     bool camera_info_valid_ = false;

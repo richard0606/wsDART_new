@@ -97,3 +97,6 @@ dart_aim_node:
     # 相机端直出的 JPEG；留空则退回订阅 raw /image_raw（2.76MB/帧，DDS 吞吐很低）
     image_topic: /image_raw
     image_topic_compressed: /image_raw/jpeg
+    # 联动调参的相机节点 FQN（相机参数 GET/SET 与 SAVE 写回的目标）；
+    # 双相机短焦实例在 config/dual/aim_wide.yaml 里覆盖为 /wide/hik_camera_wide
+    camera_node: '/hik_camera'

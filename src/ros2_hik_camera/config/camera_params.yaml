@@ -2,6 +2,11 @@
   ros__parameters:
     camera_name: narrow_stereo
 
+    # 相机选择：'' = 打开枚举到的第一台（单相机旧行为，保持向后兼容）；
+    # 双相机同型号时按序列号绑定，避免两个节点抢同一台。
+    # 序列号可用 `cat /sys/bus/usb/devices/*/serial` 或 `lsusb -v` 查看。
+    serial_number: ''
+
     # 曝光时间(微秒)：50ms=相机上限20fps；10ms=相机上限约100fps
     # 当前 BPU 模型上限 ~45fps（单帧22ms），所以 10ms 曝光下瓶颈在模型侧。
     # 注意：10ms 比原来暗 2.3 档，环境光不足时要适当加 gain。

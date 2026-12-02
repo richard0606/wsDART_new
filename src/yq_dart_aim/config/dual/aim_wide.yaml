@@ -1,0 +1,17 @@
+# 短焦算法（dart_aim_wide）差异项：叠加在 params.yaml / 平台 profile 之后。
+#
+# 这个文件按文件路径传给 dart_aim_wide，顶层键与节点名一致所以能匹配。
+# 只写短焦与长焦不同的项；HSV 阈值、形态学、偏移等其余参数沿用 params.yaml。
+dart_aim_wide:
+  ros__parameters:
+    # 短焦走 HSV 色块，不加载模型
+    use_model: false
+    # 短焦不碰下位机串口：MCU 链路归长焦实例，避免两个进程抢 /dev/ttyACM0
+    use_serial: false
+    # 独立调参端口，避免和长焦的 tcp:8766 冲突
+    tune_port: 'tcp:8767'
+    # 订阅短焦相机话题（绝对名）
+    image_topic: '/wide/image_raw'
+    image_topic_compressed: '/wide/image_raw/jpeg'
+    # 联动调参指向短焦相机节点（相机参数 GET/SET 与 SAVE 写回的目标）
+    camera_node: '/wide/hik_camera_wide'
