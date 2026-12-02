@@ -24,6 +24,12 @@ HB_MISS_MAX=${HB_MISS_MAX:-2}
 HB_TIMEOUT=${HB_TIMEOUT:-5}
 HB_MISS=0
 JPEG_MISS=0
+# 节点缺失也要连续 NODE_MISS_MAX 次才重启：启动阶段 launch 逐个拉起节点，
+# 单次查不到可能只是还没 spawn，不该误杀（实测启动期误重启过）。
+NODE_MISS_MAX=${NODE_MISS_MAX:-2}
+NODE_MISS=0
+# 启动宽限期：整套（6 节点 + 模型加载）冷启动可达 15s+，期间不做判活
+STARTUP_GRACE=${STARTUP_GRACE:-20}
 # 默认值保持单相机行为不变；只有显式设置环境变量时才覆盖。
 if [[ -n "${MONITORED_NODES:-}" ]]; then
   IFS=' ' read -r -a MONITORED_NODES <<< "${MONITORED_NODES}"
@@ -154,7 +160,9 @@ function is_node_running() {
   if timeout 5 ros2 node list --no-daemon 2>/dev/null | grep -Eq "(^|/)${node_name}$"; then
     return 0
   fi
-  if [ -n "$exe_name" ] && pgrep -x "$exe_name" >/dev/null 2>&1; then
+  # 注意：内核 comm 名截断到 15 字符（dart_fusion_node → dart_fusion_nod），
+  # pgrep -x 必须用截断后的名字，否则兜底永远不命中。
+  if [ -n "$exe_name" ] && pgrep -x "${exe_name:0:15}" >/dev/null 2>&1; then
     echo "    (ros2 node list unavailable, but process $exe_name exists)"
     return 0
   fi
@@ -170,19 +178,31 @@ function topic_alive() {
 
 function check_stack() {
   local i=0
-  local node exe
+  local node exe missing=""
   for node in "${MONITORED_NODES[@]}"; do
     exe="${MONITORED_EXES[$i]}"
     echo "- Check $node"
     if is_node_running "$node" "$exe"; then
       echo "    $node is running"
     else
-      log "WARN: $node is missing, restarting all nodes"
-      restart
-      return
+      missing="$missing $node"
     fi
     i=$((i + 1))
   done
+  if [ -n "$missing" ]; then
+    NODE_MISS=$((NODE_MISS + 1))
+    if [ "$NODE_MISS" -ge "$NODE_MISS_MAX" ]; then
+      log "WARN: nodes missing x$NODE_MISS:$missing, restarting all nodes"
+      restart
+      NODE_MISS=0
+      HB_MISS=0
+      JPEG_MISS=0
+      return
+    fi
+    log "WARN: nodes missing ($NODE_MISS/$NODE_MISS_MAX):$missing, retry next cycle"
+    return
+  fi
+  NODE_MISS=0
 
   echo "- Check heartbeat"
   if topic_alive /dart_aim/heartbeat "$HB_TIMEOUT"; then
@@ -217,8 +237,7 @@ trap 'log "watchdog exiting (signal received)"; stop_stack; exit 0' SIGTERM SIGI
 
 log "watchdog starting (workspace=$WORKING_DIR, DART_CONFIG_DIR=$DART_CONFIG_DIR)"
 bringup
-sleep "$TIMEOUT"
-sleep "$TIMEOUT"
+sleep "$STARTUP_GRACE"
 
 while true; do
   check_stack
