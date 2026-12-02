@@ -5,7 +5,7 @@
 # 这里用 /** 通配所有节点，只由 dual.launch.py 的短焦相机节点加载，所以安全。
 #
 # ⚠️ 短焦镜头 ROI/曝光待现场标定：
-#    下面曝光、增益、ROI、帧率等均先抄长焦 camera_params.yaml 的当前值，
+#    下面曝光、增益、ROI 等均先抄长焦 camera_params.yaml 的当前值，
 #    短焦是广角镜头，视场/进光量不同，现场要按实际画面重新标定 ROI 与曝光。
 "/**":
   ros__parameters:
@@ -36,8 +36,11 @@
     demosaic_backend: opencv
     demosaic_threads: 1
 
-    # ── 帧率与带宽（短焦先沿用长焦）──
-    acquisition_fps: 30.0
+    # ── 帧率与带宽（短焦主用）──
+    # acquisition_fps：60fps 提升短焦出图率；USB3 带宽按 Bayer8 1280x720@60
+    #                 约 55MB/s/路估算，两路走独立根 hub 无压力；
+    #                 模型推理异步取最新结果，不受相机帧率限制。
+    acquisition_fps: 60.0
     publish_fps: 0
     jpeg_quality: 80
 

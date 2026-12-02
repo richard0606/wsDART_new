@@ -41,13 +41,14 @@
     demosaic_threads: 1
 
     # ── 帧率与带宽（V-11）──
-    # acquisition_fps：相机侧采集上限。全幅 BGR 每帧 2.76MB，67fps 就是 185MB/s 的 DDS 流量，
-    #                 检测链路只处理得动 ~30fps，多出来的只会增加延迟和带宽争抢。
+    # acquisition_fps：相机侧采集上限。双相机架构下短焦主用，60fps 提升短焦出图率；
+    #                 长焦沿用同一上限。USB3 带宽按 Bayer8 1280x720@60 约 55MB/s/路估算，
+    #                 两路走独立根 hub 无压力；模型推理异步取最新结果，不受相机帧率限制。
     # publish_fps    ：节点侧发布限速，0=不限（默认；相机侧已经限过一次）。
     #                 需要再压时才开，内部按 0.9x 周期容忍，避免与相机周期拍频丢帧。
     # jpeg_quality   ：/image_raw/jpeg 的质量。80 与 dart_aim 调试图一致，编码时间比 90 省约 1/3。
     # raw/JPEG 都只在有订阅者时才序列化发布（Foxglove 不连时不占 CPU）。
-    acquisition_fps: 30.0
+    acquisition_fps: 60.0
     publish_fps: 0
     jpeg_quality: 80
 

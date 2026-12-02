@@ -144,12 +144,20 @@ def generate_launch_description():
             default_value='false',
             description='Set true to start foxglove bridge'
         ),
+        # 辅助进程（两相机/短焦 aim/融合）钉到 E 核，P 核留给长焦主回调与推理；
+        # i7-1260P：0-7=4P核(HT)，8-15=8E核。传 aux_cpus:=0-15 即不限制。
+        DeclareLaunchArgument(
+            'aux_cpus',
+            default_value='8-15',
+            description='辅助进程 CPU 亲和列表（默认 E 核 8-15；0-15=不限制）'
+        ),
 
         # ==================== 长焦相机（根命名空间 /hik_camera）====================
         Node(
             package='hik_camera',
             executable='hik_camera_node',
             name='hik_camera',
+            prefix=['taskset', '-c', LaunchConfiguration('aux_cpus')],
             output='screen',
             emulate_tty=True,
             parameters=[
@@ -171,6 +179,7 @@ def generate_launch_description():
             executable='hik_camera_node',
             name='hik_camera_wide',
             namespace='wide',
+            prefix=['taskset', '-c', LaunchConfiguration('aux_cpus')],
             output='screen',
             emulate_tty=True,
             parameters=[
@@ -211,6 +220,7 @@ def generate_launch_description():
             package='yq_dart_aim',
             executable='dart_aim_node',
             name='dart_aim_wide',
+            prefix=['taskset', '-c', LaunchConfiguration('aux_cpus')],
             parameters=[
                 wide_base_params,
                 aim_wide_diff,
@@ -237,6 +247,7 @@ def generate_launch_description():
             package='yq_dart_aim',
             executable='dart_fusion_node',
             name='dart_fusion_node',
+            prefix=['taskset', '-c', LaunchConfiguration('aux_cpus')],
             parameters=[
                 fusion_params,
                 *_overlay(fusion_runtime),

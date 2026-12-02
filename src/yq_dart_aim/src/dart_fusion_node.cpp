@@ -151,8 +151,8 @@ public:
         param_cb_handle_ = add_on_set_parameters_callback(
             [this](const std::vector<rclcpp::Parameter>& params) { return onParamChange(params); });
 
-        // 融合主循环 30Hz：即使两路检测都停了，也要按时推 COASTING/NO_DATA 与串口
-        fusion_timer_ = create_wall_timer(33ms, [this]() { fusionLoop(); });
+        // 融合主循环 60Hz：即使两路检测都停了，也要按时推 COASTING/NO_DATA 与串口
+        fusion_timer_ = create_wall_timer(16ms, [this]() { fusionLoop(); });
         // MCU 状态 10Hz 刷新 fresh 标志
         mcu_timer_ = create_wall_timer(100ms, [this]() { publishMcuState(); });
         // 相机 sysfs 清点 1Hz
@@ -198,15 +198,27 @@ private:
         coast_ms_.store(declare_parameter<int>("coast_ms", 500));
         hysteresis_frames_.store(declare_parameter<int>("hysteresis_frames", 3));
 
-        wide_to_tele_scale_.store(declare_parameter<double>("wide_to_tele_scale", 1.0));
+        // 光学默认：长焦 40mm / 短焦 12mm，同传感器像元尺寸 → 像素尺度 k=40/12。
+        // 铅垂线安装约束下 bx≈0，by=基线偏移，现场用 calibrate_dual.py 精标。
+        wide_to_tele_scale_.store(declare_parameter<double>("wide_to_tele_scale", 40.0 / 12.0));
         wide_to_tele_offset_x_.store(declare_parameter<double>("wide_to_tele_offset_x", 0.0));
         wide_to_tele_offset_y_.store(declare_parameter<double>("wide_to_tele_offset_y", 0.0));
         mapping_calibrated_.store(declare_parameter<bool>("mapping_calibrated", false));
 
-        kf_q_.store(declare_parameter<double>("kf_q", 50.0));
+        // 各向异性过程噪声：目标水平移动为主（q_x 大），垂直极小幅（q_y 小）
+        kf_q_x_.store(declare_parameter<double>("kf_q_x", 200.0));
+        kf_q_y_.store(declare_parameter<double>("kf_q_y", 5.0));
         kf_r_tele_.store(declare_parameter<double>("kf_r_tele", 4.0));
-        kf_r_wide_.store(declare_parameter<double>("kf_r_wide", 25.0));
+        // 宽焦原生像素噪声（映射到长焦帧时 ×k²≈11 倍 → 逆方差加权天然偏向长焦）
+        kf_r_wide_.store(declare_parameter<double>("kf_r_wide", 4.0));
         gate_chi2_.store(declare_parameter<double>("gate_chi2", 9.0));
+
+        // 锁定状态机（aim_information=1 的条件）：误差小 + 速度低 + 持续 + 滞回
+        lock_enter_px_.store(declare_parameter<double>("lock_enter_px", 1.5));
+        lock_exit_px_.store(declare_parameter<double>("lock_exit_px", 3.0));
+        lock_vel_px_s_.store(declare_parameter<double>("lock_vel_px_s", 30.0));
+        lock_steady_ms_.store(declare_parameter<int>("lock_steady_ms", 150));
+        lock_deadzone_px_.store(declare_parameter<double>("lock_deadzone_px", 0.5));
 
         tele_serial_ = declare_parameter<std::string>("tele_serial", "DA6038614");
         wide_serial_ = declare_parameter<std::string>("wide_serial", "DA6038615");
@@ -218,8 +230,8 @@ private:
         crop_width_.store(std::max(1, static_cast<int>(declare_parameter<int>("crop_width", 1280))));
         crop_height_.store(std::max(1, static_cast<int>(declare_parameter<int>("crop_height", 720))));
 
-        kf_x_ = KalmanFilter(kf_q_.load(), gate_chi2_.load());
-        kf_y_ = KalmanFilter(kf_q_.load(), gate_chi2_.load());
+        kf_x_ = KalmanFilter(kf_q_x_.load(), gate_chi2_.load());
+        kf_y_ = KalmanFilter(kf_q_y_.load(), gate_chi2_.load());
     }
 
     rcl_interfaces::msg::SetParametersResult onParamChange(
@@ -249,14 +261,26 @@ private:
                 mapping_calibrated_.store(p.as_bool());
                 RCLCPP_INFO(get_logger(), "mapping_calibrated = %s",
                             p.as_bool() ? "true" : "false");
-            } else if (name == "kf_q") {
-                kf_q_.store(std::max(0.0, p.as_double()));
+            } else if (name == "kf_q_x") {
+                kf_q_x_.store(std::max(0.0, p.as_double()));
+            } else if (name == "kf_q_y") {
+                kf_q_y_.store(std::max(0.0, p.as_double()));
             } else if (name == "kf_r_tele") {
                 kf_r_tele_.store(std::max(0.0, p.as_double()));
             } else if (name == "kf_r_wide") {
                 kf_r_wide_.store(std::max(0.0, p.as_double()));
             } else if (name == "gate_chi2") {
                 gate_chi2_.store(std::max(0.0, p.as_double()));
+            } else if (name == "lock_enter_px") {
+                lock_enter_px_.store(std::max(0.0, p.as_double()));
+            } else if (name == "lock_exit_px") {
+                lock_exit_px_.store(std::max(0.0, p.as_double()));
+            } else if (name == "lock_vel_px_s") {
+                lock_vel_px_s_.store(std::max(0.0, p.as_double()));
+            } else if (name == "lock_steady_ms") {
+                lock_steady_ms_.store(std::max(0, static_cast<int>(p.as_int())));
+            } else if (name == "lock_deadzone_px") {
+                lock_deadzone_px_.store(std::max(0.0, p.as_double()));
             } else if (name == "default_target") {
                 default_target_.store(clampTargetId(static_cast<int>(p.as_int())));
             } else if (name == "debug_max_fps") {
@@ -294,6 +318,8 @@ private:
         double stamp_s = 0.0;  // 接收时刻（单调时钟）
         float center_x = 0.0f;
         float center_y = 0.0f;
+        float err_x = 0.0f;  // 该路自算误差（含自己的偏移标定，未乘 p_err）
+        float err_y = 0.0f;
         int target_type = 0;
         int dart_id = 0;
     };
@@ -306,6 +332,8 @@ private:
         snap.stamp_s = steadyNowSeconds();
         snap.center_x = msg->center_x;
         snap.center_y = msg->center_y;
+        snap.err_x = msg->err_x;
+        snap.err_y = msg->err_y;
         snap.target_type = msg->target_type;
         snap.dart_id = msg->dart_id;
 
@@ -319,9 +347,9 @@ private:
         const double dt = last_kf_time_s_ > 0.0 ? now_s - last_kf_time_s_ : 0.0;
         last_kf_time_s_ = now_s;
 
-        // KF 参数运行期生效
-        kf_x_.setProcessNoise(kf_q_.load());
-        kf_y_.setProcessNoise(kf_q_.load());
+        // KF 参数运行期生效（X/Y 各向异性：水平移动为主，垂直微动）
+        kf_x_.setProcessNoise(kf_q_x_.load());
+        kf_y_.setProcessNoise(kf_q_y_.load());
         kf_x_.setGateChi2(gate_chi2_.load());
         kf_y_.setGateChi2(gate_chi2_.load());
 
@@ -340,7 +368,10 @@ private:
             wide.valid && (now_s - wide.stamp_s) * 1000.0 <= timeout_ms;
 
         // 两路都失效时立刻退出瞄准稳态，避免滞回确认期间继续给下位机 aim=1
-        if (!tele_fresh && !wide_fresh) aim_steady_active_ = false;
+        if (!tele_fresh && !wide_fresh) {
+            aim_steady_active_ = false;
+            locked_ = false;
+        }
 
         FusionArbiterConfig arb_cfg;
         arb_cfg.detection_timeout_ms = detection_timeout_ms_.load();
@@ -362,6 +393,8 @@ private:
              decision.mode == FusionMode::kSingleWide)) {
             kf_x_.clear();
             kf_y_.clear();
+            locked_ = false;
+            aim_steady_active_ = false;
             tele_last_kf_stamp_ = 0.0;
             wide_last_kf_stamp_ = 0.0;
             tele_last_kf_x_ = tele_last_kf_y_ = -1.0f;
@@ -388,31 +421,45 @@ private:
         const double by = wide_to_tele_offset_y_.load();
         const double r_wide_mapped = KalmanFilter::mapWideVariance(kf_r_wide_.load(), k_scale);
 
-        // 量测去重：主循环 30Hz，检测到达可能更慢；模型模式同一推理批还会被
-        // 跨帧重复发布（质心完全相同）。同一量测重复喂 KF 会让协方差虚假收缩
-        // （aim 节点的 SG 滤波当年按 resultSeq 去重就是同一原因）。
-        // 只有「到达时间戳变化 且 质心值变化」才计入一次更新。
-        if (decision.use_tele && tele.valid && tele.stamp_s != tele_last_kf_stamp_ &&
-            (tele.center_x != tele_last_kf_x_ || tele.center_y != tele_last_kf_y_)) {
-            const auto ux = kf_x_.update(tele.center_x, r_tele);
-            const auto uy = kf_y_.update(tele.center_y, r_tele);
-            last_innovation_tele_ = ux.innovation;
-            (void)uy;
-            tele_last_kf_stamp_ = tele.stamp_s;
-            tele_last_kf_x_ = tele.center_x;
-            tele_last_kf_y_ = tele.center_y;
+        // 单相机主用（默认短焦角色）：直接滤波该路「自身误差」（含其自己的偏移标定），
+        // 输出尊重主用相机的标定；双相机融合：滤波质心（统一到长焦帧）。
+        const bool single_lane = (decision.mode == FusionMode::kSingleTele ||
+                                  decision.mode == FusionMode::kSingleWide);
+
+        // 量测去重：主循环 60Hz，检测到达可能更慢；模型模式同一推理批还会被
+        // 跨帧重复发布（量测值完全相同）。同一量测重复喂 KF 会让协方差虚假收缩。
+        // 只有「到达时间戳变化 且 量测值变化」才计入一次更新。
+        if (decision.use_tele && tele.valid && tele.stamp_s != tele_last_kf_stamp_) {
+            const double zx = single_lane ? tele.err_x : tele.center_x;
+            const double zy = single_lane ? tele.err_y : tele.center_y;
+            if (zx != tele_last_kf_x_ || zy != tele_last_kf_y_) {
+                const auto ux = kf_x_.update(zx, r_tele);
+                const auto uy = kf_y_.update(zy, r_tele);
+                last_innovation_tele_ = ux.innovation;
+                (void)uy;
+                tele_last_kf_stamp_ = tele.stamp_s;
+                tele_last_kf_x_ = zx;
+                tele_last_kf_y_ = zy;
+            }
         }
-        if (decision.use_wide && wide.valid && wide.stamp_s != wide_last_kf_stamp_ &&
-            (wide.center_x != wide_last_kf_x_ || wide.center_y != wide_last_kf_y_)) {
-            const double zx = KalmanFilter::mapWideMeasurement(wide.center_x, k_scale, bx);
-            const double zy = KalmanFilter::mapWideMeasurement(wide.center_y, k_scale, by);
-            const auto ux = kf_x_.update(zx, r_wide_mapped);
-            const auto uy = kf_y_.update(zy, r_wide_mapped);
-            last_innovation_wide_ = ux.innovation;
-            (void)uy;
-            wide_last_kf_stamp_ = wide.stamp_s;
-            wide_last_kf_x_ = wide.center_x;
-            wide_last_kf_y_ = wide.center_y;
+        if (decision.use_wide && wide.valid && wide.stamp_s != wide_last_kf_stamp_) {
+            const double zx = single_lane
+                                  ? wide.err_x
+                                  : KalmanFilter::mapWideMeasurement(wide.center_x, k_scale, bx);
+            const double zy = single_lane
+                                  ? wide.err_y
+                                  : KalmanFilter::mapWideMeasurement(wide.center_y, k_scale, by);
+            // 单相机滤波自身误差时用原生噪声；双相机映射到长焦帧后噪声 ×k²
+            const double r_w = single_lane ? kf_r_wide_.load() : r_wide_mapped;
+            if (zx != wide_last_kf_x_ || zy != wide_last_kf_y_) {
+                const auto ux = kf_x_.update(zx, r_w);
+                const auto uy = kf_y_.update(zy, r_w);
+                last_innovation_wide_ = ux.innovation;
+                (void)uy;
+                wide_last_kf_stamp_ = wide.stamp_s;
+                wide_last_kf_x_ = zx;
+                wide_last_kf_y_ = zy;
+            }
         }
 
         double fused_x = kf_x_.initialized() ? kf_x_.x() : 0.0;
@@ -426,6 +473,7 @@ private:
         if (decision.send_zero) {
             // NO_DATA：send(0, 0)，并清空 KF，恢复后从首帧量测重新起步
             aim_steady_active_ = false;
+            locked_ = false;
             kf_x_.clear();
             kf_y_.clear();
             tele_last_kf_stamp_ = 0.0;
@@ -439,53 +487,79 @@ private:
             fused_x = 0.0;
             fused_y = 0.0;
         } else if (decision.hold_last_error) {
-            // COASTING：保持上次误差，aim_info=0
+            // COASTING：保持上次误差，aim_info=0，立即解锁
             aim_steady_active_ = false;
+            locked_ = false;
             send_err = last_send_err_;
             aim_info = 0.0f;
             fused_x = last_fused_x_;
             fused_y = last_fused_y_;
         } else if (kf_x_.initialized()) {
-            OffsetLookup lookup = snapshotOffsets();
-            coord_calculator_.updateOffset(lookup, enemy, dart_id);
-            const int cx = crop_width_.load() / 2 +
-                           static_cast<int>(coord_calculator_.getCurrentOffsetX());
-            const int cy = crop_height_.load() / 2 + static_cast<int>(offset_y_.load());
+            double err_x_raw = 0.0;
+            double err_y_raw = 0.0;
+            bool err_valid = true;
+            if (single_lane) {
+                // KF 状态即主用相机自身误差（含其自己的偏移标定）
+                err_x_raw = kf_x_.x();
+                err_y_raw = kf_y_.x();
+                // 显示坐标：误差换算回画面位置（供调试图/状态展示）
+                fused_x = crop_width_.load() / 2.0 + err_x_raw;
+                fused_y = crop_height_.load() / 2.0 + err_y_raw;
+            } else {
+                OffsetLookup lookup = snapshotOffsets();
+                coord_calculator_.updateOffset(lookup, enemy, dart_id);
+                const int cx = crop_width_.load() / 2 +
+                               static_cast<int>(coord_calculator_.getCurrentOffsetX());
+                const int cy = crop_height_.load() / 2 + static_cast<int>(offset_y_.load());
+                CalcParams calc;
+                calc.p_err = p_err_.load();
+                calc.offset_y = offset_y_.load();
+                const AimResult aim = coord_calculator_.calculate(
+                    cv::Point2f(static_cast<float>(fused_x), static_cast<float>(fused_y)),
+                    cv::Point(cx, cy), calc);
+                err_valid = aim.valid;
+                err_x_raw = aim.err_x;
+                err_y_raw = aim.err_y;
+            }
 
-            CalcParams calc;
-            calc.p_err = p_err_.load();
-            calc.offset_y = offset_y_.load();
-            const AimResult aim =
-                coord_calculator_.calculate(cv::Point2f(static_cast<float>(fused_x),
-                                                        static_cast<float>(fused_y)),
-                                            cv::Point(cx, cy), calc);
-
-            if (!aim.valid) {
-                // 理论上 KF 输出不应为负；作为兜底，避免把无效误差 0 当成已瞄准
+            if (!err_valid) {
                 aim_steady_active_ = false;
+                locked_ = false;
                 send_err = 0.0f;
             } else {
-                if (std::abs(aim.err_x) < AIM_THRESHOLD) {
-                    if (!aim_steady_active_) {
-                        aim_steady_active_ = true;
-                        aim_steady_since_ = now_tp;
+                // ── 锁定状态机：什么时候发 aim_information=1 ──
+                // 进入：|err| < lock_enter_px 且 |KF速度| < lock_vel_px_s 持续 lock_steady_ms；
+                // 退出：|err| > lock_exit_px 或 |速度| > 2×阈值（滞回防边界抖动）；
+                // 数据失效（COASTING/NO_DATA/源切换）立即解锁。
+                // 速度门限利用 KF 速度状态：目标/云台还在动就不算锁定，
+                // 避免「扫过目标瞬间误差小」被误判为已瞄准。
+                const double vel = kf_x_.vx();
+                const double vel_th = lock_vel_px_s_.load();
+                if (!locked_) {
+                    if (std::abs(err_x_raw) < lock_enter_px_.load() && std::abs(vel) < vel_th) {
+                        if (!aim_steady_active_) {
+                            aim_steady_active_ = true;
+                            aim_steady_since_ = now_tp;
+                        }
+                        const auto steady_ms =
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                now_tp - aim_steady_since_)
+                                .count();
+                        if (steady_ms >= lock_steady_ms_.load()) locked_ = true;
+                    } else {
+                        aim_steady_active_ = false;
                     }
-                } else {
+                } else if (std::abs(err_x_raw) > lock_exit_px_.load() ||
+                           std::abs(vel) > 2.0 * vel_th) {
+                    locked_ = false;
                     aim_steady_active_ = false;
                 }
-                const auto steady_ms =
-                    aim_steady_active_
-                        ? std::chrono::duration_cast<std::chrono::milliseconds>(now_tp -
-                                                                              aim_steady_since_)
-                              .count()
-                        : 0;
-                const bool aimed = aim_steady_active_ && steady_ms >= AIM_STEADY_MS;
-                aim_info = aimed ? 1.0f : 0.0f;
+                aim_info = locked_ ? 1.0f : 0.0f;
 
-                if (aimed && std::abs(aim.err_x) < AIM_DEAD_ZONE) {
-                    send_err = 0.0f;
+                if (locked_ && std::abs(err_x_raw) < lock_deadzone_px_.load()) {
+                    send_err = 0.0f;  // 死区冻结，防云台猎振
                 } else {
-                    send_err = static_cast<float>(aim.scaled_err_x);
+                    send_err = static_cast<float>(err_x_raw * p_err_.load());
                 }
             }
 
@@ -495,6 +569,7 @@ private:
         } else {
             // 还没有任何有效轨迹：不下发
             aim_steady_active_ = false;
+            locked_ = false;
             send_err = 0.0f;
         }
 
@@ -553,7 +628,7 @@ private:
             kf_x_.initialized() ? static_cast<float>(kf_x_.positionStd()) : 0.0f;
         status.innovation_tele = static_cast<float>(last_innovation_tele_);
         status.innovation_wide = static_cast<float>(last_innovation_wide_);
-        status.detail = decision.detail;
+        status.detail = decision.detail + (locked_ ? "｜已锁定" : "");
         status_pub_->publish(status);
     }
 
@@ -710,6 +785,8 @@ private:
     // ==================== 调试图 ====================
     void onDebugImage(sensor_msgs::msg::CompressedImage::SharedPtr msg) {
         if (!publish_debug_image_.load()) return;
+        // 无订阅者不解码不编码：省 CPU 与带宽（foxglove 没开面板时零开销）
+        if (debug_image_pub_->get_subscription_count() == 0) return;
 
         const double now_s = steadyNowSeconds();
         const double min_interval = 1.0 / static_cast<double>(debug_max_fps_.load());
@@ -832,14 +909,20 @@ private:
     std::atomic<int> detection_timeout_ms_{300};
     std::atomic<int> coast_ms_{500};
     std::atomic<int> hysteresis_frames_{3};
-    std::atomic<double> wide_to_tele_scale_{1.0};
+    std::atomic<double> wide_to_tele_scale_{40.0 / 12.0};
     std::atomic<double> wide_to_tele_offset_x_{0.0};
     std::atomic<double> wide_to_tele_offset_y_{0.0};
     std::atomic<bool> mapping_calibrated_{false};
-    std::atomic<double> kf_q_{50.0};
+    std::atomic<double> kf_q_x_{200.0};
+    std::atomic<double> kf_q_y_{5.0};
     std::atomic<double> kf_r_tele_{4.0};
-    std::atomic<double> kf_r_wide_{25.0};
+    std::atomic<double> kf_r_wide_{4.0};
     std::atomic<double> gate_chi2_{9.0};
+    std::atomic<double> lock_enter_px_{1.5};
+    std::atomic<double> lock_exit_px_{3.0};
+    std::atomic<double> lock_vel_px_s_{30.0};
+    std::atomic<int> lock_steady_ms_{150};
+    std::atomic<double> lock_deadzone_px_{0.5};
     std::atomic<int> default_target_{2};
     std::atomic<int> debug_max_fps_{10};
     std::atomic<bool> publish_debug_image_{true};
@@ -851,6 +934,7 @@ private:
 
     // 运行状态
     double last_kf_time_s_ = 0.0;
+    bool locked_ = false;  // 锁定状态机输出（aim_information=1）
     bool aim_steady_active_ = false;
     std::chrono::steady_clock::time_point aim_steady_since_{};
     int current_dart_id_ = 0;

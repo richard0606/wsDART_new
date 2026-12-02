@@ -2,8 +2,7 @@
 #
 # 参数分层约定与 params.yaml 一致：本文件是包内默认值，运行期可用
 #   ros2 param set /dart_fusion_node <name> <value>
-# 修改映射与 KF 参数（wide_to_tele_* / mapping_calibrated / kf_r_* 等），
-# 参数回调会立即更新原子变量，下一帧融合生效，不需要重启节点。
+# 修改映射/KF/锁定参数，参数回调立即更新原子变量，下一帧生效，无需重启。
 dart_fusion_node:
   ros__parameters:
     # ─────────── 串口（fusion 是 unified 模式下唯一的串口所有者）───────────
@@ -11,7 +10,7 @@ dart_fusion_node:
     bound_rate: 115200
     serial_rx_timeout_ms: 3000
 
-    # ─────────── 瞄准与偏移（与 params.yaml 保持一致）───────────
+    # ─────────── 瞄准与偏移（双相机融合输出用长焦标定；单相机主用走该路自身误差）───────────
     p_err: 8.0
     offset_y: 0.0
     # offset_<目标><镖号>：目标 0=未指定 1=前哨站 2=基地；镖号 0~3
@@ -28,20 +27,42 @@ dart_fusion_node:
     offset_2_2: 34.0
     offset_2_3: 30.0
 
-    # ─────────── 仲裁与 KF ───────────
+    # ─────────── 仲裁 ───────────
     detection_timeout_ms: 300
     coast_ms: 500
     hysteresis_frames: 3
-    # 宽焦坐标 -> 长焦 crop 帧：x_tele = k*x_wide + bx；y_tele = k*y_wide + by
-    wide_to_tele_scale: 1.0
+
+    # ─────────── 光学映射（长焦 40mm / 短焦 12mm，同传感器）───────────
+    # x_tele = k*x_wide + bx；y_tele = k*y_wide + by
+    # k 默认 40/12=3.333（焦距比=像素尺度比）；铅垂线安装 → bx≈0，by=基线偏移。
+    # 现场用 tools/calibrate_dual.py 精标 k/bx/by 后 --write 持久化并置 mapping_calibrated。
+    wide_to_tele_scale: 3.3333333
     wide_to_tele_offset_x: 0.0
     wide_to_tele_offset_y: 0.0
-    # 未标定时双路只信长焦，宽焦仅作长焦失效时的备份
+    # 未标定时双路只信长焦，宽焦仅作长焦失效时的备份（容错不受影响）
     mapping_calibrated: false
-    kf_q: 50.0
+
+    # ─────────── 卡尔曼（各向异性 + 逆方差加权）───────────
+    # 目标运动特性：水平移动为主、垂直极小幅 → X 过程噪声大、Y 小。
+    # 单位 px/s²（加速度谱密度），X 按长焦帧像素计。
+    kf_q_x: 200.0
+    kf_q_y: 5.0
+    # 量测噪声（各自原生帧像素²）：长焦 σ≈2px；短焦 σ≈2px。
+    # 双路融合时短焦映射到长焦帧 R×k²≈44 → 逆方差加权长焦占比 ≈92%（长焦分辨率高，权重大）。
     kf_r_tele: 4.0
-    kf_r_wide: 25.0
+    kf_r_wide: 4.0
     gate_chi2: 9.0
+
+    # ─────────── 锁定状态机（aim_information 何时发 1）───────────
+    # 进入：|err| < lock_enter_px 且 |KF速度| < lock_vel_px_s 持续 lock_steady_ms；
+    # 退出：|err| > lock_exit_px 或 |速度| > 2×lock_vel_px_s（滞回防边界抖动）；
+    # COASTING/NO_DATA/源切换立即解锁。阈值按当前主用帧像素计（单相机=该相机帧）。
+    lock_enter_px: 1.5
+    lock_exit_px: 3.0
+    lock_vel_px_s: 30.0
+    lock_steady_ms: 150
+    # 已锁定且 |err| < 死区 → 下发 0，冻结云台防猎振
+    lock_deadzone_px: 0.5
 
     # ─────────── 相机清点 / 模式管理 ───────────
     tele_serial: DA6038614
@@ -49,7 +70,7 @@ dart_fusion_node:
     # 无 MCU 提示时的兜底目标：0=不瞄准 1=前哨站 2=基地（与 aim 节点语义一致）
     default_target: 2
 
-    # ─────────── 调试 ───────────
+    # ─────────── 调试（无订阅者时零编码零带宽）───────────
     debug_max_fps: 10
     publish_debug_image: true
 

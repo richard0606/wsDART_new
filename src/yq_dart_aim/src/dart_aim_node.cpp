@@ -1509,14 +1509,25 @@ private:
 
     // 调试图限速**每帧只能判一次**：debugDue() 会推进 last_debug_time_，
     // 在同一帧里判两次的话第二次必然是 false，会导致调试图永远发不出去。
-    const bool debug_this_frame = publish_debug_image_.load() && debugDue();
+    // 订阅者门控：无订阅者时不做 clone/画框/标注，省主回调 CPU；
+    // mask 与 image 的订阅者可能不同，分别判断。
+    const bool debug_image_wanted =
+        (compressed_image_pub_ && compressed_image_pub_->get_subscription_count() > 0) ||
+        (use_model_.load() && model_debug_compressed_pub_ &&
+         model_debug_compressed_pub_->get_subscription_count() > 0);
+    const bool debug_mask_wanted =
+        publish_compressed_mask_.load() && compressed_mask_pub_ &&
+        compressed_mask_pub_->get_subscription_count() > 0;
+    const bool debug_this_frame = publish_debug_image_.load() && debugDue() &&
+                                  (debug_image_wanted || debug_mask_wanted);
 
     cv::Mat debug_base;
     if (model_mode) {
       // 模型模式：异步提交裁剪图（上一帧未消费时 submit 内部直接跳过），取最新结果
       model_detector_.submit(cropped);
       targets = model_detector_.getResults();
-      if (debug_this_frame) {
+      // 只有图像话题有订阅者时才 clone/画框；只订阅 mask 时不必生成调试图
+      if (debug_this_frame && debug_image_wanted) {
         debug_base = cropped.clone();
         drawModelDetections(debug_base, targets);
       }
@@ -1638,6 +1649,8 @@ private:
     }
 
     // ── 7) 串口调试话题 ──
+    // 仅 use_serial=true（单相机直连 MCU）时镜像串口状态；unified 架构下串口归
+    // fusion 节点独占，/mcu_state、/serial_debug 由 fusion 发布，这里不再重复。
     if (use_serial_.load()) {
       std_msgs::msg::Float32MultiArray serial_msg;
       // 保持 3 个元素（target, dart, encoder），下游 Foxglove 布局/tune.py 按此解析；
@@ -1656,19 +1669,25 @@ private:
 
     // ── 8) 调试图（交给调试线程编码发布，不占图像回调）──
     if (debug_this_frame) {
-      // 模型模式下 debug_base 已经画好检测框；HSV 模式为空，clone 原图
-      cv::Mat debug_vis = debug_base.empty() ? cropped.clone() : std::move(debug_base);
-      // 画调试图标注（十字瞄准线 + 目标点）
-      cv::drawMarker(debug_vis, center_img, cv::Scalar(255, 0, 0), cv::MARKER_CROSS, 20, 2);
-      if (target.x >= 0) {
-        cv::circle(debug_vis, center_img, 6, cv::Scalar(255, 0, 0), 2);
-        cv::circle(debug_vis, target, 4, cv::Scalar(0, 255, 0), -1);
+      cv::Mat debug_vis;
+      // 只有图像话题有订阅者时才 clone/画标注；mask 订阅者只走下面的 mask 分支
+      if (debug_image_wanted) {
+        // 模型模式下 debug_base 已经画好检测框；HSV 模式为空，clone 原图
+        debug_vis = debug_base.empty() ? cropped.clone() : std::move(debug_base);
+        // 画调试图标注（十字瞄准线 + 目标点）
+        cv::drawMarker(debug_vis, center_img, cv::Scalar(255, 0, 0), cv::MARKER_CROSS, 20, 2);
+        if (target.x >= 0) {
+          cv::circle(debug_vis, center_img, 6, cv::Scalar(255, 0, 0), 2);
+          cv::circle(debug_vis, target, 4, cv::Scalar(0, 255, 0), -1);
+        }
       }
       std::lock_guard<std::mutex> lock(debug_mutex_);
       debug_img_ = std::move(debug_vis);
-      debug_mask_ = mask;
+      debug_mask_ = debug_mask_wanted ? mask : cv::Mat();
       debug_header_ = header;
-      new_debug_frame_.store(true);
+      if (!debug_img_.empty() || !debug_mask_.empty()) {
+        new_debug_frame_.store(true);
+      }
     }
 
     // ── 9) 帧率统计（给 STATUS）──
@@ -1718,7 +1737,13 @@ private:
   void publishDebugImages(const cv::Mat& img, const cv::Mat& mask,
                           const std_msgs::msg::Header& header) {
     try {
-      if (!img.empty()) {
+      // 发布前再查一次订阅者：主回调检查后订阅者可能已断开，
+      // 无订阅者就不编码；/dart_debug 与 /model_debug 可能被不同订阅者使用。
+      const bool image_wanted =
+          compressed_image_pub_ && compressed_image_pub_->get_subscription_count() > 0;
+      const bool model_wanted = use_model_.load() && model_debug_compressed_pub_ &&
+                                model_debug_compressed_pub_->get_subscription_count() > 0;
+      if (!img.empty() && (image_wanted || model_wanted)) {
         try {
           std::vector<unsigned char> buf;
           std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, 80};
@@ -1727,10 +1752,12 @@ private:
             comp_msg.header = header;
             comp_msg.format = "jpeg";
             comp_msg.data.assign(buf.begin(), buf.end());
-            compressed_image_pub_->publish(comp_msg);
+            if (image_wanted) {
+              compressed_image_pub_->publish(comp_msg);
+            }
             // 模型模式下 /model_debug 与 /dart_debug 是同一张图（框+十字都在上面），
             // 复用同一份 JPEG 编码，避免每帧编码两次。
-            if (use_model_.load() && model_debug_compressed_pub_) {
+            if (model_wanted) {
               model_debug_compressed_pub_->publish(comp_msg);
             }
           }
@@ -1740,7 +1767,9 @@ private:
       }
 
       // 压缩 mask（模型模式下没有 mask，跳过）
-      if (publish_compressed_mask_.load() && !mask.empty()) {
+      const bool mask_wanted = publish_compressed_mask_.load() && compressed_mask_pub_ &&
+                               compressed_mask_pub_->get_subscription_count() > 0;
+      if (mask_wanted && !mask.empty()) {
         try {
           std::vector<unsigned char> mbuf;
           if (cv::imencode(".png", shrinkForDebug(mask), mbuf)) {
