@@ -219,7 +219,6 @@ private:
         lock_exit_px_.store(declare_parameter<double>("lock_exit_px", 9.0));
         lock_vel_px_s_.store(declare_parameter<double>("lock_vel_px_s", 80.0));
         lock_steady_ms_.store(declare_parameter<int>("lock_steady_ms", 200));
-        lock_deadzone_px_.store(declare_parameter<double>("lock_deadzone_px", 0.5));
         // 放宽段：连续跟踪满 aim_relax_after_ms 后，容差/速度门限放宽，避免稳态误差卡死永不发射
         aim_relax_after_ms_.store(declare_parameter<int>("aim_relax_after_ms", 2500));
         lock_enter_max_px_.store(declare_parameter<double>("lock_enter_max_px", 12.0));
@@ -284,8 +283,6 @@ private:
                 lock_vel_px_s_.store(std::max(0.0, p.as_double()));
             } else if (name == "lock_steady_ms") {
                 lock_steady_ms_.store(std::max(0, static_cast<int>(p.as_int())));
-            } else if (name == "lock_deadzone_px") {
-                lock_deadzone_px_.store(std::max(0.0, p.as_double()));
             } else if (name == "aim_relax_after_ms") {
                 aim_relax_after_ms_.store(std::max(0, static_cast<int>(p.as_int())));
             } else if (name == "lock_enter_max_px") {
@@ -449,9 +446,16 @@ private:
                 const auto uy = kf_y_.update(zy, r_tele);
                 last_innovation_tele_ = ux.innovation;
                 (void)uy;
-                tele_last_kf_stamp_ = tele.stamp_s;
-                tele_last_kf_x_ = zx;
-                tele_last_kf_y_ = zy;
+                if (ux.accepted) {
+                    tele_last_kf_stamp_ = tele.stamp_s;
+                    tele_last_kf_x_ = zx;
+                    tele_last_kf_y_ = zy;
+                } else {
+                    // 拒收≠永远忽略：真实目标跳变会被 χ² 门当野值。膨胀协方差后
+                    // 下一轮重试同一量测（去重只在接受时记录），几轮内接受，避免卡死旧位置。
+                    kf_x_.inflateCovariance(2.0);
+                    kf_y_.inflateCovariance(2.0);
+                }
             }
         }
         if (decision.use_wide && wide.valid && wide.stamp_s != wide_last_kf_stamp_) {
@@ -468,9 +472,14 @@ private:
                 const auto uy = kf_y_.update(zy, r_w);
                 last_innovation_wide_ = ux.innovation;
                 (void)uy;
-                wide_last_kf_stamp_ = wide.stamp_s;
-                wide_last_kf_x_ = zx;
-                wide_last_kf_y_ = zy;
+                if (ux.accepted) {
+                    wide_last_kf_stamp_ = wide.stamp_s;
+                    wide_last_kf_x_ = zx;
+                    wide_last_kf_y_ = zy;
+                } else {
+                    kf_x_.inflateCovariance(2.0);
+                    kf_y_.inflateCovariance(2.0);
+                }
             }
         }
 
@@ -540,14 +549,15 @@ private:
                 locked_ = false;
                 send_err = 0.0f;
             } else {
-                // ── 锁定状态机：什么时候发 aim_information=1（发射许可）──
-                // 语义：收敛稳定 + 在发射容差内，而非必须压到某个像素精度。
-                // 正常段：|err| < lock_enter_px 且 |KF速度| < lock_vel_px_s 持续 lock_steady_ms；
-                // 放宽段：连续跟踪满 aim_relax_after_ms 后容差放宽到 lock_enter_max_px、
-                //         速度门限×2 —— 稳态误差/机械回差压不进小阈值时也能最终发射；
-                // 退出：|err| > 当前段退出阈值 或 |速度| > 2×门限（滞回防抖）；
-                // 速度门限保证「还在扫向目标」时不会一碰到目标就误判锁定；
-                // 数据失效（NO_DATA/源切换）解锁并重置跟踪计时，COASTING 短暂丢帧不重置。
+                // ── 锁定状态机：aim_information=1 = 发射许可 + 保持指令 ──
+                // 锁定后下发误差恒为 0：目标小范围移动时让下位机原地保持，不追；
+                // 只有目标移动超出容差（离得远了）才解锁恢复追踪。
+                // 进入：正常段 |err| < lock_enter_px 且 |KF速度| < lock_vel_px_s 持续 lock_steady_ms；
+                //       连续跟踪满 aim_relax_after_ms 进放宽段（容差 lock_enter_max_px、速度门限×2，
+                //       稳态误差/机械回差压不进小阈值也能最终发射）；
+                // 退出：只看位置 |err| > 当前段退出阈值（小范围快速抖动不会误解锁）；
+                // 速度门限只用于进入：保证还在扫向目标时不会一碰到就误判锁定；
+                // NO_DATA/源切换解锁并重置跟踪计时，COASTING 短暂丢帧只解锁不重置。
                 if (!tracking_active_) {
                     tracking_active_ = true;
                     track_since_ = now_tp;
@@ -556,6 +566,11 @@ private:
                     std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - track_since_)
                         .count();
                 const bool relaxed = track_ms >= aim_relax_after_ms_.load();
+                if (relaxed && !locked_relaxed_) {
+                    RCLCPP_INFO(get_logger(),
+                                "跟踪已持续 %.1fs，进入放宽段：容差 %.0f→%.0fpx，保证最终能发射",
+                                track_ms / 1000.0, lock_enter_px_.load(), lock_enter_max_px_.load());
+                }
                 locked_relaxed_ = relaxed;
                 const double enter_th = relaxed ? lock_enter_max_px_.load() : lock_enter_px_.load();
                 const double exit_th = relaxed ? lock_exit_max_px_.load() : lock_exit_px_.load();
@@ -572,21 +587,27 @@ private:
                             std::chrono::duration_cast<std::chrono::milliseconds>(
                                 now_tp - aim_steady_since_)
                                 .count();
-                        if (steady_ms >= lock_steady_ms_.load()) locked_ = true;
+                        if (steady_ms >= lock_steady_ms_.load()) {
+                            locked_ = true;
+                            RCLCPP_INFO(get_logger(),
+                                        "已锁定：目标稳定在容差内（误差 %.1fpx），云台保持不动，可以发射",
+                                        err_x_raw);
+                        }
                     } else {
                         aim_steady_active_ = false;
                     }
-                } else if (std::abs(err_x_raw) > exit_th || std::abs(vel) > 2.0 * vel_th) {
+                } else if (std::abs(err_x_raw) > exit_th) {
+                    // 退出只看位置：目标小范围动（含快速抖动）保持不追，离远了才恢复追踪
                     locked_ = false;
                     aim_steady_active_ = false;
+                    RCLCPP_INFO(get_logger(),
+                                "目标移动超出容差（%.1fpx > %.1fpx），解除锁定，恢复追踪",
+                                std::abs(err_x_raw), exit_th);
                 }
                 aim_info = locked_ ? 1.0f : 0.0f;
 
-                if (locked_ && std::abs(err_x_raw) < lock_deadzone_px_.load()) {
-                    send_err = 0.0f;  // 死区冻结，防云台猎振
-                } else {
-                    send_err = static_cast<float>(err_x_raw * p_err_.load());
-                }
+                // 锁定期间一律下发 0（保持指令）；未锁定/已解锁时正常下发误差继续追踪
+                send_err = locked_ ? 0.0f : static_cast<float>(err_x_raw * p_err_.load());
             }
 
             last_send_err_ = send_err;
@@ -654,8 +675,16 @@ private:
             kf_x_.initialized() ? static_cast<float>(kf_x_.positionStd()) : 0.0f;
         status.innovation_tele = static_cast<float>(last_innovation_tele_);
         status.innovation_wide = static_cast<float>(last_innovation_wide_);
-        status.detail = decision.detail +
-                        (locked_ ? (locked_relaxed_ ? "｜已锁定(放宽)" : "｜已锁定") : "");
+        std::string lock_note;
+        if (locked_) {
+            lock_note = "｜已锁定：云台保持，可发射";
+        } else if (decision.mode == FusionMode::kCoasting) {
+            lock_note = "｜短暂丢失，保持瞄准等待恢复";
+        } else if (decision.mode != FusionMode::kNoData) {
+            lock_note = locked_relaxed_ ? "｜放宽段追踪中（容差已放宽，保证最终发射）"
+                                        : "｜追踪中，等待收敛";
+        }
+        status.detail = decision.detail + lock_note;
         status_pub_->publish(status);
     }
 
@@ -949,7 +978,6 @@ private:
     std::atomic<double> lock_exit_px_{9.0};
     std::atomic<double> lock_vel_px_s_{80.0};
     std::atomic<int> lock_steady_ms_{200};
-    std::atomic<double> lock_deadzone_px_{0.5};
     std::atomic<int> aim_relax_after_ms_{2500};
     std::atomic<double> lock_enter_max_px_{12.0};
     std::atomic<double> lock_exit_max_px_{18.0};

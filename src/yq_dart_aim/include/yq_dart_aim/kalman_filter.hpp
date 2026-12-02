@@ -41,6 +41,11 @@ public:
     // 清空初始化状态（NO_DATA 超时后调用，下次量测重新起步，避免长期预测后 chi² 拒收）
     void clear();
 
+    // 拒收后膨胀协方差（factor≥1）：真实目标跳变会被 chi² 门当野值拒收，
+    // 膨胀后重试同一量测，几轮内必然接受，避免滤波器卡死在旧位置。
+    // 只放大对角项，保持对称正定；状态 x/vx 不变。
+    void inflateCovariance(double factor);
+
     bool initialized() const { return initialized_; }
 
     // 预测。dt 会被 clamp 到 [0, 0.5] 秒；未初始化时不改变状态。

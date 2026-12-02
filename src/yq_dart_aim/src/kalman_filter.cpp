@@ -74,6 +74,12 @@ void KalmanFilter::predict(double dt) {
     p11_ = new_p11 + q_ * dt;
 }
 
+void KalmanFilter::inflateCovariance(double factor) {
+    const double f = std::max(1.0, factor);
+    p00_ = std::min(p00_ * f, 1e6);
+    p11_ = std::min(p11_ * f, 1e6);
+}
+
 KalmanFilter::UpdateResult KalmanFilter::update(double z, double r) {
     UpdateResult result;
 

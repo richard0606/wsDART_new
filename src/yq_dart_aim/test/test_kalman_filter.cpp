@@ -114,3 +114,25 @@ TEST(KalmanFilterTest, WideMeasurementVarianceScalesByKSquared) {
 }
 
 }  // namespace
+// 真实目标跳变被 chi² 门拒收后，膨胀协方差重试应能在几轮内重新捕获，
+// 而不是永远卡死在旧位置（锁定=保持语义下这会导致永不解锁）。
+TEST(KalmanFilter, RejectedJumpReacquiredAfterInflation) {
+  yq_dart_aim::KalmanFilter kf(50.0, 9.0);
+  kf.reset(100.0, 4.0);
+  for (int i = 0; i < 50; ++i) {
+    kf.predict(0.016);
+    kf.update(100.0, 4.0);
+  }
+  const auto r = kf.update(130.0, 4.0);
+  EXPECT_FALSE(r.accepted);
+  bool ok = false;
+  for (int i = 0; i < 20; ++i) {
+    kf.inflateCovariance(2.0);
+    if (kf.update(130.0, 4.0).accepted) {
+      ok = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(ok);
+  EXPECT_NEAR(kf.x(), 130.0, 5.0);
+}
