@@ -100,3 +100,8 @@ dart_aim_node:
     # 联动调参的相机节点 FQN（相机参数 GET/SET 与 SAVE 写回的目标）；
     # 双相机短焦实例在 config/dual/aim_wide.yaml 里覆盖为 /wide/hik_camera_wide
     camera_node: '/hik_camera'
+    # DartDetection 发布话题（绝对名）；双相机由 unified.launch.py 分别设为
+    # /tele/detection、/wide/detection；改后需重启
+    detection_topic: /detection
+    # use_serial=false 时订阅融合节点发布的 McuState（绝对名）；改后需重启
+    mcu_state_topic: /mcu_state

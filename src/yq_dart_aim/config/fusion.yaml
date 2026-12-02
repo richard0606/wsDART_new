@@ -1,0 +1,58 @@
+# 双相机融合节点默认参数（unified.launch.py 加载）
+#
+# 参数分层约定与 params.yaml 一致：本文件是包内默认值，运行期可用
+#   ros2 param set /dart_fusion_node <name> <value>
+# 修改映射与 KF 参数（wide_to_tele_* / mapping_calibrated / kf_r_* 等），
+# 参数回调会立即更新原子变量，下一帧融合生效，不需要重启节点。
+dart_fusion_node:
+  ros__parameters:
+    # ─────────── 串口（fusion 是 unified 模式下唯一的串口所有者）───────────
+    usart_port: /dev/ttyACM0
+    bound_rate: 115200
+    serial_rx_timeout_ms: 3000
+
+    # ─────────── 瞄准与偏移（与 params.yaml 保持一致）───────────
+    p_err: 8.0
+    offset_y: 0.0
+    # offset_<目标><镖号>：目标 0=未指定 1=前哨站 2=基地；镖号 0~3
+    offset_0_0: 35.0
+    offset_0_1: 35.0
+    offset_0_2: 35.0
+    offset_0_3: 35.0
+    offset_1_0: 35.0
+    offset_1_1: 35.0
+    offset_1_2: 35.0
+    offset_1_3: 35.0
+    offset_2_0: 12.0
+    offset_2_1: 29.0
+    offset_2_2: 34.0
+    offset_2_3: 30.0
+
+    # ─────────── 仲裁与 KF ───────────
+    detection_timeout_ms: 300
+    coast_ms: 500
+    hysteresis_frames: 3
+    # 宽焦坐标 -> 长焦 crop 帧：x_tele = k*x_wide + bx；y_tele = k*y_wide + by
+    wide_to_tele_scale: 1.0
+    wide_to_tele_offset_x: 0.0
+    wide_to_tele_offset_y: 0.0
+    # 未标定时双路只信长焦，宽焦仅作长焦失效时的备份
+    mapping_calibrated: false
+    kf_q: 50.0
+    kf_r_tele: 4.0
+    kf_r_wide: 25.0
+    gate_chi2: 9.0
+
+    # ─────────── 相机清点 / 模式管理 ───────────
+    tele_serial: DA6038614
+    wide_serial: DA6038615
+    # 无 MCU 提示时的兜底目标：0=不瞄准 1=前哨站 2=基地（与 aim 节点语义一致）
+    default_target: 2
+
+    # ─────────── 调试 ───────────
+    debug_max_fps: 10
+    publish_debug_image: true
+
+    # crop 帧尺寸：检测消息里的 center 就在这个坐标系，融合中心 = crop/2
+    crop_width: 1280
+    crop_height: 720

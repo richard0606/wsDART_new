@@ -62,6 +62,8 @@
 #include "yq_dart_aim/sg_filter.hpp"
 #include "yq_dart_aim/coordinate_calculator.hpp"
 #include "yq_dart_aim/serial_manager.hpp"
+#include "yq_dart_aim/msg/dart_detection.hpp"
+#include "yq_dart_aim/msg/mcu_state.hpp"
 
 namespace {
 
@@ -186,6 +188,8 @@ public:
         "/model_debug/image_compressed", 10);
     serial_pub_ = this->create_publisher<std_msgs::msg::Float32MultiArray>("/serial", 10);
     serial_debug_pub_ = this->create_publisher<std_msgs::msg::String>("/serial_debug", 10);
+    detection_pub_ = this->create_publisher<yq_dart_aim::msg::DartDetection>(
+        getString("detection_topic"), 10);
     // 心跳：进程活着且执行器没卡死时每 HEARTBEAT_MS 发一帧，看门狗用它判断"活着但卡死"
     heartbeat_pub_ = this->create_publisher<std_msgs::msg::Header>("/dart_aim/heartbeat", 10);
     heartbeat_timer_ = this->create_wall_timer(std::chrono::milliseconds(yq_dart_aim::HEARTBEAT_MS),
@@ -229,6 +233,17 @@ public:
     use_serial_.store(getBool("use_serial"));
     serial_manager_.setEnabled(use_serial_.load());
     if (use_serial_.load()) serial_manager_.startMonitoring();
+
+    // ==================== MCU 状态来源 ====================
+    // use_serial=true 走旧串口路径；false 时由融合节点统一持有串口，
+    // 本节点只订阅它转发的 McuState。两个来源都通过 getMcuStatus() 读取。
+    if (!use_serial_.load()) {
+      mcu_state_sub_ = this->create_subscription<yq_dart_aim::msg::McuState>(
+          getString("mcu_state_topic"), 10,
+          std::bind(&DartAimNode::onMcuState, this, std::placeholders::_1));
+      RCLCPP_INFO(this->get_logger(), "MCU 状态源: %s (McuState)",
+                  getString("mcu_state_topic").c_str());
+    }
 
     // ==================== 模型检测器初始化 ====================
     // use_model_ 表示"用户是否要求模型模式"，加载失败不会把它改回 false，
@@ -557,7 +572,7 @@ public:
     m["mode"] = currentModeName();
     m["backend"] = yq_dart_aim::backendName(infer_backend_);
     m["target_class"] = className(currentWantClass());
-    m["serial_connected"] = serial_manager_.hasValidData() ? "yes" : "no";
+    m["serial_connected"] = getMcuStatus().valid ? "yes" : "no";
     m["serial_port_open"] = serial_manager_.isEnabled() && serial_manager_.isConnected() ? "yes" : "no";
     m["infer_fails"] = std::to_string(model_detector_.inferFailStreak());
     m["last_detection_ms"] = std::to_string(
@@ -997,11 +1012,59 @@ private:
     return (use_model_.load() && model_detector_.isReady()) ? "model" : "hsv";
   }
 
+  // 一帧 MCU 状态的统一视图。use_serial=true 直接读旧串口路径；
+  // use_serial=false 读融合节点转发的 McuState。调用方只认 valid，
+  // 不再各自判断数据到底来自串口还是话题。
+  struct McuStatus {
+    int target = 0;
+    int dart_id = 0;
+    float encoder_angle = 0.0f;
+    bool valid = false;
+  };
+
+  McuStatus getMcuStatus() {
+    McuStatus status;
+    if (use_serial_.load()) {
+      // 旧单机路径：保持原有的"先取最新值，再用 hasValidData 判新鲜度"语义
+      serial_manager_.getReceivedData(status.target, status.dart_id, status.encoder_angle);
+      status.valid = serial_manager_.hasValidData();
+      return status;
+    }
+
+    // 融合路径：McuState.fresh 由发布端按 SERIAL_STALE_MS 判定；
+    // 本地再用同一个 500ms 窗兜底，防止发布端停更后一直沿用旧提示。
+    status.target = current_target_;
+    status.dart_id = current_dart_id_;
+    status.encoder_angle = rx_angle_;
+    if (!mcu_state_fresh_ ||
+        mcu_state_last_valid_.time_since_epoch().count() == 0) {
+      return status;
+    }
+    const auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - mcu_state_last_valid_)
+                            .count();
+    status.valid = age_ms < yq_dart_aim::SERIAL_STALE_MS;
+    return status;
+  }
+
+  void onMcuState(const yq_dart_aim::msg::McuState::SharedPtr msg) {
+    // McuState 与图像回调同在单线程执行器里，不需要加锁。
+    current_target_ = clampTargetId(static_cast<int>(msg->enemy));
+    current_dart_id_ =
+        std::max(0, std::min(yq_dart_aim::MAX_DART_ID, static_cast<int>(msg->dart_id)));
+    rx_angle_ = msg->encoder_angle;
+    mcu_state_fresh_ = msg->fresh;
+    if (msg->fresh) {
+      // 与 SerialManager 一致：按本地收到校验通过数据的时刻计时，不用 header.stamp。
+      mcu_state_last_valid_ = std::chrono::steady_clock::now();
+    }
+  }
+
   // 当前"要打"的模型类别 id（-1 = 不瞄准）。给 STATUS 用。
-  int currentWantClass() const {
-    const bool serial_has_hint = serial_manager_.hasValidData();
+  int currentWantClass() {
+    const McuStatus mcu = getMcuStatus();
     return yq_dart_aim::ModelDetector::classIdForTarget(
-        serial_has_hint ? current_target_ : model_default_target_);
+        mcu.valid ? current_target_ : model_default_target_);
   }
 
   static std::string className(int class_id) {
@@ -1418,22 +1481,18 @@ private:
     const auto t_start = std::chrono::steady_clock::now();
     last_frame_size_ = image.size();
 
-    // ── 1) 先读串口（V-34：本帧的偏移/目标选择要用最新的目标提示，不能用上一帧的）──
-    // 目标提示与 use_serial_ 解耦：即使关闭了串口调试话题，也要用下位机的目标提示；
-    // 从未收到过有效包、或 MCU 超过 SERIAL_STALE_MS 没发包时 hasValidData()=false，
+    // ── 1) 先读 MCU 状态（V-34：本帧的偏移/目标选择要用最新的提示，不能用上一帧的）──
+    // getMcuStatus() 统一封装 use_serial=true 的串口路径与 false 的 McuState 话题路径；
+    // 从未收到过有效数据、或超过 SERIAL_STALE_MS 没更新时 valid=false，
     // 此时模型模式走兜底目标，HSV 模式不瞄准（见 selectTarget）
-    int rx_target = 0;
-    int rx_dart = 0;
-    float rx_angle = 0.0f;
-    serial_manager_.getReceivedData(rx_target, rx_dart, rx_angle);
-    const bool serial_hint = serial_manager_.hasValidData();
-    if (serial_hint) {
-      current_target_ = rx_target;
-      current_dart_id_ = rx_dart;
+    const McuStatus mcu = getMcuStatus();
+    if (mcu.valid) {
+      current_target_ = mcu.target;
+      current_dart_id_ = mcu.dart_id;
     }
     const bool model_mode = use_model_.load() && model_detector_.isReady();
-    // 本帧"打哪个"：有串口提示听下位机的；没有则模型模式用兜底目标，HSV 模式不瞄准
-    const int aim_hint = serial_hint ? current_target_ : (model_mode ? model_default_target_ : 0);
+    // 本帧"打哪个"：有 MCU 提示听下位机的；没有则模型模式用兜底目标，HSV 模式不瞄准
+    const int aim_hint = mcu.valid ? current_target_ : (model_mode ? model_default_target_ : 0);
 
     // ── 2) 裁剪中心区域（ROI 视图，零拷贝）──
     cv::Mat cropped = image_processor_.cropCenter(
@@ -1473,6 +1532,10 @@ private:
     // 下位机的 enemy 字段指定打哪个目标：1=前哨站(s0_o6)、2=基地(s1_o7)、0=无目标
     // 模型类别 id 与 enemy 不是同一个编号体系，必须查表映射，不能直接比
     cv::Point2f target(-1, -1);
+    // 对外发布用原始质心：模型模式取 SG 滤波前的 t.center，HSV 取 selectTarget 的结果。
+    cv::Point2f raw_center(-1, -1);
+    int selected_class_id = -1;
+    float selected_confidence = 0.0f;
     if (model_mode) {
       const int want_class = yq_dart_aim::ModelDetector::classIdForTarget(aim_hint);
       if (want_class >= 0) {
@@ -1485,6 +1548,9 @@ private:
               filtered_x_ = sg_filter_x_.push(t.center.x);
               last_result_seq_ = seq;
             }
+            raw_center = t.center;
+            selected_class_id = t.class_id;
+            selected_confidence = t.confidence;
             target = cv::Point2f(filtered_x_, t.center.y);
             break;
           }
@@ -1496,6 +1562,7 @@ private:
       }
     } else {
       target = target_detector_.selectTarget(targets, aim_hint);
+      if (target.x >= 0) raw_center = target;
     }
 
     // 坐标计算：瞄准中心 = 图像中心 + 偏移补偿
@@ -1504,8 +1571,10 @@ private:
                                cy + static_cast<int>(calc_params_.offset_y));
 
     // ── 5) 瞄准判定（V-15：按时间而不是按帧数，换帧率不改变时间语义）──
+    yq_dart_aim::AimResult aim_result;
+    bool aimed = false;
     if (target.x >= 0) {
-      auto aim_result = coord_calculator_.calculate(target, center_img, calc_params_);
+      aim_result = coord_calculator_.calculate(target, center_img, calc_params_);
 
       if (std::abs(aim_result.err_x) < yq_dart_aim::AIM_THRESHOLD) {
         if (!aim_steady_active_) {
@@ -1519,7 +1588,7 @@ private:
                                  ? std::chrono::duration_cast<std::chrono::milliseconds>(
                                        t_start - aim_steady_since_).count()
                                  : 0;
-      const bool aimed = aim_steady_active_ && steady_ms >= yq_dart_aim::AIM_STEADY_MS;
+      aimed = aim_steady_active_ && steady_ms >= yq_dart_aim::AIM_STEADY_MS;
       const float aim_info = aimed ? 1.0f : 0.0f;
 
       float send_err;
@@ -1550,13 +1619,31 @@ private:
       status_aiming_ = false;
     }
 
-    // ── 6) 串口调试话题 ──
+    // ── 6) 发布本帧检测结果（供融合节点跨相机仲裁）──
+    {
+      yq_dart_aim::msg::DartDetection detection_msg;
+      detection_msg.header = header;  // stamp 使用图像帧时间
+      detection_msg.valid = target.x >= 0;
+      detection_msg.target_type = aim_hint;
+      detection_msg.dart_id = current_dart_id_;
+      detection_msg.class_id = selected_class_id;
+      detection_msg.confidence = selected_confidence;
+      detection_msg.center_x = detection_msg.valid ? raw_center.x : 0.0f;
+      detection_msg.center_y = detection_msg.valid ? raw_center.y : 0.0f;
+      detection_msg.err_x = detection_msg.valid ? static_cast<float>(aim_result.err_x) : 0.0f;
+      detection_msg.err_y = detection_msg.valid ? static_cast<float>(aim_result.err_y) : 0.0f;
+      detection_msg.aimed = aimed;
+      detection_msg.mode = model_mode ? "model" : "hsv";
+      detection_pub_->publish(detection_msg);
+    }
+
+    // ── 7) 串口调试话题 ──
     if (use_serial_.load()) {
       std_msgs::msg::Float32MultiArray serial_msg;
       // 保持 3 个元素（target, dart, encoder），下游 Foxglove 布局/tune.py 按此解析；
       // "是否在 500ms 内收到过包"看 STATUS 的 serial_connected
       serial_msg.data = {static_cast<float>(current_target_),
-                         static_cast<float>(current_dart_id_), rx_angle};
+                         static_cast<float>(current_dart_id_), mcu.encoder_angle};
       serial_pub_->publish(serial_msg);
 
       const std::string hex = serial_manager_.getLastRxHex();
@@ -1567,7 +1654,7 @@ private:
       }
     }
 
-    // ── 7) 调试图（交给调试线程编码发布，不占图像回调）──
+    // ── 8) 调试图（交给调试线程编码发布，不占图像回调）──
     if (debug_this_frame) {
       // 模型模式下 debug_base 已经画好检测框；HSV 模式为空，clone 原图
       cv::Mat debug_vis = debug_base.empty() ? cropped.clone() : std::move(debug_base);
@@ -1584,7 +1671,7 @@ private:
       new_debug_frame_.store(true);
     }
 
-    // ── 8) 帧率统计（给 STATUS）──
+    // ── 9) 帧率统计（给 STATUS）──
     ++frame_count_;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                              t_start - fps_window_start_).count();
@@ -1730,10 +1817,12 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr model_debug_compressed_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr serial_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr serial_debug_pub_;
+  rclcpp::Publisher<yq_dart_aim::msg::DartDetection>::SharedPtr detection_pub_;
   rclcpp::Publisher<std_msgs::msg::Header>::SharedPtr heartbeat_pub_;
   rclcpp::TimerBase::SharedPtr heartbeat_timer_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
   rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr image_compressed_sub_;
+  rclcpp::Subscription<yq_dart_aim::msg::McuState>::SharedPtr mcu_state_sub_;
   OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
 
   // 转发发布/订阅
@@ -1751,6 +1840,9 @@ private:
   // 状态
   int current_target_ = 0;
   int current_dart_id_ = 0;
+  float rx_angle_ = 0.0f;
+  bool mcu_state_fresh_ = false;
+  std::chrono::steady_clock::time_point mcu_state_last_valid_{};
   cv::Size last_frame_size_{};           // 用于 crop 参数组合校验；没收到图前为 0x0
   bool aim_steady_active_ = false;        // 误差进入 AIM_THRESHOLD 后开始计时
   std::chrono::steady_clock::time_point aim_steady_since_{};

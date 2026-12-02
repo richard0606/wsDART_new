@@ -18,7 +18,12 @@ TEST(ParamRegistry, NamesUniqueAndNonEmpty) {
     EXPECT_NE(p.group, nullptr);
     EXPECT_NE(p.desc, nullptr);
     EXPECT_NE(paramGroupLabel(p.group), nullptr);
-    EXPECT_TRUE(p.def != nullptr && p.def[0] != '\0') << p.name << " 缺默认值";
+    // model_path 是通用覆盖路径，空串=按后端用 model_path_cpu/bpu，属合法默认
+    if (std::string(p.name) == "model_path") {
+      EXPECT_NE(p.def, nullptr);
+    } else {
+      EXPECT_TRUE(p.def != nullptr && p.def[0] != '\0') << p.name << " 缺默认值";
+    }
   }
   EXPECT_GE(paramRegistry().size(), 40u);
 }
@@ -71,6 +76,7 @@ TEST(ParamRegistry, NonTunableAreOnlyPathsPortsTopics) {
   std::set<std::string> expected_non_tunable = {
       "bound_rate", "usart_port", "tune_port", "tune_baud", "image_topic",
       "image_topic_compressed", "model_path", "model_path_cpu", "model_path_bpu", "infer_backend",
+      "camera_node", "detection_topic", "mcu_state_topic",
   };
   for (const auto& p : paramRegistry()) {
     if (!p.tunable) {

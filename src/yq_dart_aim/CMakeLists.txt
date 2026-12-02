@@ -18,6 +18,7 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 find_package(ament_cmake REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rcl_interfaces REQUIRED)
 find_package(sensor_msgs REQUIRED)
@@ -26,6 +27,14 @@ find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(ament_index_cpp REQUIRED)
+
+# 自定义消息：双相机融合链路共用
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/DartDetection.msg"
+  "msg/McuState.msg"
+  "msg/DartFusionStatus.msg"
+  DEPENDENCIES std_msgs
+)
 
 # 公共源码：节点与单元测试共用（V-41）
 add_library(yq_dart_aim_core STATIC
@@ -38,6 +47,8 @@ add_library(yq_dart_aim_core STATIC
   src/param_registry.cpp
   src/param_tuner.cpp
   src/yaml_writer.cpp
+  src/kalman_filter.cpp
+  src/fusion_arbiter.cpp
 )
 target_include_directories(yq_dart_aim_core PUBLIC
   include
@@ -59,6 +70,14 @@ add_executable(dart_aim_node
   src/dart_aim_node.cpp
 )
 target_link_libraries(dart_aim_node yq_dart_aim_core)
+# B 代理会在 dart_aim_node 里发布 DartDetection / 订阅 McuState，需要本包消息类型支持
+rosidl_target_interfaces(dart_aim_node ${PROJECT_NAME} "rosidl_typesupport_cpp")
+
+add_executable(dart_fusion_node
+  src/dart_fusion_node.cpp
+)
+target_link_libraries(dart_fusion_node yq_dart_aim_core)
+rosidl_target_interfaces(dart_fusion_node ${PROJECT_NAME} "rosidl_typesupport_cpp")
 
 # ==================== 推理后端（可多选，运行期用 infer_backend 参数切换）====================
 #   CPU(ORT) : ONNX Runtime，跑切好的 .onnx
@@ -188,6 +207,7 @@ message(STATUS "yq_dart_aim: 默认推理后端 = ${DART_INFER_BACKEND}")
 
 install(TARGETS
   dart_aim_node
+  dart_fusion_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -212,6 +232,10 @@ if(BUILD_TESTING)
   target_link_libraries(test_param_registry yq_dart_aim_core)
   ament_add_gtest(test_target_detector test/test_target_detector.cpp)
   target_link_libraries(test_target_detector yq_dart_aim_core)
+  ament_add_gtest(test_kalman_filter test/test_kalman_filter.cpp)
+  target_link_libraries(test_kalman_filter yq_dart_aim_core)
+  ament_add_gtest(test_fusion_arbiter test/test_fusion_arbiter.cpp)
+  target_link_libraries(test_fusion_arbiter yq_dart_aim_core)
 
   # 格式检查：默认不进 colcon test（存量代码尚未按 .clang-format 重排，等单独一个
   # "只做格式"的提交后再开）。开启：colcon build --cmake-args -DDART_ENABLE_FORMAT_TEST=ON

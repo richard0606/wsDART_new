@@ -281,31 +281,48 @@ private:
         }
 
         // 非空序列号：遍历全部设备精确匹配。空序列号：保持旧行为打开第一台。
-        const MV_CC_DEVICE_INFO* selected_device = nullptr;
         std::string actual_serials;
-        for (unsigned int i = 0; i < device_list.nDeviceNum; ++i) {
-            const MV_CC_DEVICE_INFO* dev = device_list.pDeviceInfo[i];
-            const std::string serial = deviceSerialNumber(dev);
-            const std::string model = deviceModelName(dev);
+        auto selectDevice = [&]() -> const MV_CC_DEVICE_INFO* {
+            const MV_CC_DEVICE_INFO* selected = nullptr;
+            actual_serials.clear();
+            if (device_list.pDeviceInfo == nullptr) return selected;
+            for (unsigned int i = 0; i < device_list.nDeviceNum; ++i) {
+                const MV_CC_DEVICE_INFO* dev = device_list.pDeviceInfo[i];
+                const std::string serial = deviceSerialNumber(dev);
+                const std::string model = deviceModelName(dev);
 
-            if (!actual_serials.empty()) actual_serials += ", ";
-            actual_serials += "[" + std::to_string(i) + "] '" +
-                              (serial.empty() ? std::string("<无序列号>") : serial) + "' (";
-            actual_serials += model.empty() ? std::string("<未知型号>") : model;
-            actual_serials += ")";
+                if (!actual_serials.empty()) actual_serials += ", ";
+                actual_serials += "[" + std::to_string(i) + "] '" +
+                                  (serial.empty() ? std::string("<无序列号>") : serial) + "' (";
+                actual_serials += model.empty() ? std::string("<未知型号>") : model;
+                actual_serials += ")";
 
-            if (serial_number_.empty()) {
-                if (i == 0) selected_device = dev;
-            } else if (dev != nullptr && dev->nTLayerType == MV_USB_DEVICE &&
-                       serial == serial_number_) {
-                selected_device = dev;
+                if (serial_number_.empty()) {
+                    if (i == 0) selected = dev;
+                } else if (dev != nullptr && dev->nTLayerType == MV_USB_DEVICE &&
+                           serial == serial_number_) {
+                    selected = dev;
+                }
             }
-        }
+            return selected;
+        };
 
-        if (selected_device == nullptr) {
-            RCLCPP_FATAL(this->get_logger(),
-                         "serial_number='%s' 未匹配到相机；实际枚举到 %u 台，序列号: [%s]",
-                         serial_number_.c_str(), device_list.nDeviceNum, actual_serials.c_str());
+        // 按序列号绑定但当前未枚举到时不要退出：相机可能后插，节点保持存活并每秒重枚举。
+        // 只有 rclcpp 关闭时才离开循环；一旦匹配成功就继续走原来的打开流程。
+        const MV_CC_DEVICE_INFO* selected_device = selectDevice();
+        while (selected_device == nullptr && rclcpp::ok()) {
+            RCLCPP_ERROR_THROTTLE(
+                this->get_logger(), *this->get_clock(), 1000,
+                "serial_number='%s' 未匹配到相机；实际枚举到 %u 台，序列号: [%s]；1s 后重试",
+                serial_number_.c_str(), device_list.nDeviceNum, actual_serials.c_str());
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            device_list = MV_CC_DEVICE_INFO_LIST{};
+            nRet_ = MV_CC_EnumDevices(MV_GIGE_DEVICE | MV_USB_DEVICE, &device_list);
+            selected_device = selectDevice();
+        }
+        if (!rclcpp::ok() || selected_device == nullptr) {
+            RCLCPP_WARN(this->get_logger(), "等待相机序列号 '%s' 时节点关闭",
+                        serial_number_.c_str());
             return false;
         }
 

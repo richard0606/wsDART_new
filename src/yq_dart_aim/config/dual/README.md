@@ -1,147 +1,102 @@
-# 双相机双算法（dual.launch.py）
+# 双相机配置目录（unified.launch.py / dual.launch.py）
 
-本目录配合 `launch/dual.launch.py`，把**长焦（模型）+ 短焦（HSV 色块）**两套链路同时拉起。
-长焦链路与现有单相机 `start.launch.py` 行为保持一致；短焦链路全部落在 `/wide/` 命名空间下。
+本目录存放双相机相关的补充参数。两条启动路径共用相机/短焦基础配置，但定位不同：
 
-## 架构
+| 启动文件 | 定位 | 串口所有者 | 是否融合 |
+| --- | --- | --- | --- |
+| `launch/unified.launch.py` | **推荐，双相机融合模式**：两路检测交给 `dart_fusion_node` 仲裁后统一下发 | `dart_fusion_node` | 是，发布 `/fusion/status`、`/fusion/tx`，并给 aim 节点提供 `/mcu_state` |
+| `launch/dual.launch.py` | **无融合直连模式**：保留旧的双相机并行链路，长焦 aim 独占串口；短焦只做 HSV 检测 | 长焦 `dart_aim_node` | 否，两路各自运行，没有融合仲裁 |
 
-| 角色 | 节点（FQN） | 可执行文件 | 命名空间 | 序列号参数 | 算法模式 |
-| --- | --- | --- | --- | --- | --- |
-| 长焦相机 | `/hik_camera` | `hik_camera_node` | 根 | `tele_serial`（默认 `DA6038614`） | — |
-| 短焦相机 | `/wide/hik_camera_wide` | `hik_camera_node` | `/wide` | `wide_serial`（默认 `DA6038615`） | — |
-| 长焦算法 | `/dart_aim_node` | `dart_aim_node` | 根 | — | `use_model=true`（YOLO/BPU/ORT） |
-| 短焦算法 | `/dart_aim_wide` | `dart_aim_node` | 根 | — | `use_model=false`（HSV 色块） |
+用户手册、模式机、标定和服务切换请看：
+[`docs/双相机融合.md`](../../../../docs/双相机融合.md)。
 
-关键约定：
+## 文件说明
 
-- 相机节点内部使用**相对话题名**，所以短焦相机放进 `/wide` 命名空间后，话题自动变成
-  `/wide/image_raw`、`/wide/image_raw/jpeg`、`/wide/camera_info`，不需要 remap。
-- 长焦算法沿用 `params.yaml → profiles/<平台>.yaml → $DART_CONFIG_DIR/params_runtime.yaml`
-  三层文件叠加，`usart_port=/dev/ttyACM0`、`tune_port=tcp:8766`、心跳 `/dart_aim/heartbeat` 不变。
-- 短焦算法：`params.yaml`/profile 顶层键是 `dart_aim_node:`，对 `dart_aim_wide` 不匹配，
-  所以 launch 里用 python 读取后以**普通 dict** 传给节点（launch 会包成 `/**` 生效），
-  再叠加 `config/dual/aim_wide.yaml`（`dart_aim_wide:`）与 `params_runtime.yaml` 文件路径。
-  短焦差异项见下表。
+| 文件 | 用途 |
+| --- | --- |
+| `aim_wide.yaml` | 短焦算法 `dart_aim_wide` 差异项：`use_model=false`、独立调参端口、`/wide/*` 图像话题 |
+| `camera_wide.yaml` | 短焦相机参数补充层：广角 ROI/曝光初值、`serial_number` 留空由 launch 覆盖 |
+| `camera_info_wide.yaml` | 短焦相机内参（当前是长焦副本，待现场标定） |
+| `README.md` | 本说明 |
 
-### 短焦差异项（`aim_wide.yaml`）
+融合节点自己的参数在 `config/fusion.yaml`；标定结果可写到
+`$DART_CONFIG_DIR/fusion_runtime.yaml`，`unified.launch.py` 启动时会在
+`fusion.yaml` 之后叠加该文件。
 
-| 参数 | 值 | 说明 |
-| --- | --- | --- |
-| `use_model` | `false` | 走 HSV 色块，不加载模型 |
-| `use_serial` | `false` | 不碰下位机串口（MCU 链路归长焦） |
-| `tune_port` | `tcp:8767` | 与长焦 `tcp:8766` 错开 |
-| `image_topic` | `/wide/image_raw` | 短焦原始图 |
-| `image_topic_compressed` | `/wide/image_raw/jpeg` | 短焦 JPEG（实际订阅源） |
+## 参数分层
 
-其余 HSV 阈值、形态学、目标筛选、偏移等参数沿用 `params.yaml`。
-短焦内参见 `camera_info_wide.yaml`（当前为长焦副本，待标定）。
-短焦相机曝光/ROI 见 `camera_wide.yaml`（当前抄长焦，待现场标定）。
+### 相机
 
-## 话题对照表
+- 长焦：包内 `camera_params.yaml` → `$DART_CONFIG_DIR/camera_params_runtime.yaml` → 末尾 dict
+  （`camera_info_url`、`use_sensor_data_qos`、`serial_number`）。
+- 短焦：同样的相机基线 → `config/dual/camera_wide.yaml` → 末尾 dict。
+- `serial_number` 在末尾 dict 中由 launch 参数 `tele_serial` / `wide_serial` 绑定，
+  默认 `DA6038614` / `DA6038615`。
 
-| 话题 | 长焦链路 | 短焦链路 |
-| --- | --- | --- |
-| 原始图 | `/image_raw` | `/wide/image_raw` |
-| JPEG | `/image_raw/jpeg` | `/wide/image_raw/jpeg` |
-| 相机内参 | `/camera_info` | `/wide/camera_info` |
-| 瞄准结果 | `/dart_debug` | `/wide/dart_debug` |
-| 调试图（compressed） | `/dart_debug/image_compressed` | `/wide/dart_debug/image_compressed` |
-| 调试图 mask（compressed） | `/dart_debug/mask_compressed` | `/wide/dart_debug/mask_compressed` |
-| 模型调试图（compressed） | `/model_debug/image_compressed` | `/wide/model_debug/image_compressed` |
-| 串口下发/状态 | `/serial` | `/wide/serial` |
-| 串口调试 | `/serial_debug` | `/wide/serial_debug` |
-| 心跳 | `/dart_aim/heartbeat` | `/wide/dart_aim/heartbeat` |
-| 录制转发（`enable_record=true` 时） | `/debug_record/*` | `/wide/debug_record/*` |
+### 算法
 
-说明：`dart_aim_node.cpp` 内部发布的话题是**绝对名**，短焦实例在 `dual.launch.py` 里
-逐条 remap 到 `/wide/` 前缀；订阅端图像话题由 `aim_wide.yaml` 直接指向 `/wide/`。
-看门狗默认只检查长焦的 `/dart_aim/heartbeat` 与 `/image_raw/jpeg`，短焦节点是否在线
-通过 `MONITORED_NODES` 里的节点名检查。
+- 长焦 `dart_aim_node`：`params.yaml` → `profiles/<平台>.yaml` →
+  `$DART_CONFIG_DIR/params_runtime.yaml` → 覆盖 dict
+  `{use_serial: false, detection_topic: /tele/detection}`。
+- 短焦 `dart_aim_wide`：把 `params.yaml`/profile 的 `dart_aim_node` 段读成普通 dict →
+  `config/dual/aim_wide.yaml` → `$DART_CONFIG_DIR/params_runtime.yaml` → 覆盖 dict
+  `{use_serial: false, detection_topic: /wide/detection}`。
+- 两个 aim 节点都不再拥有串口；`unified.launch.py` 中由 `dart_fusion_node`
+  独占 `/dev/ttyACM0`。
 
-## 序列号 ↔ 镜头映射
+### 融合
 
-约定（当前假设）：
+- `config/fusion.yaml`（顶层 `dart_fusion_node:`）→
+  `$DART_CONFIG_DIR/fusion_runtime.yaml`（存在才叠加）→ 末尾 serial 覆盖 dict。
+- 标定工具 `tools/calibrate_dual.py --write` 只更新 `fusion_runtime.yaml` 中的
+  `wide_to_tele_scale`、`wide_to_tele_offset_x`、`wide_to_tele_offset_y`、
+  `mapping_calibrated`，保留文件里的其它键。
 
-- `DA6038614` → **长焦** → 根命名空间 `/hik_camera`
-- `DA6038615` → **短焦** → `/wide/hik_camera_wide`
-
-两个物理相机对调时，只要在 launch 上交换序列号即可（命名空间/话题结构不变）：
+## 快速启动
 
 ```bash
-ros2 launch yq_dart_aim dual.launch.py tele_serial:=DA6038615 wide_serial:=DA6038614
-```
+source /opt/ros/humble/setup.bash
+source install/setup.bash
 
-注意：序列号只决定“哪个物理相机绑到哪个逻辑角色”。如果实际是**镜头/机身整体对调**，
-还要同步把短焦的 ROI/曝光（`camera_wide.yaml`）和短焦内参（`camera_info_wide.yaml`）
-改成对应镜头的标定值，否则图像窗口和内参会对不上。
+# 融合模式（推荐）
+ros2 launch yq_dart_aim unified.launch.py
 
-## 手动启动与调试
+# 融合 + foxglove
+ros2 launch yq_dart_aim unified.launch.py debug:=true
 
-```bash
-# 正常双相机
+# 无融合直连模式（保留用于对比/回退）
 ros2 launch yq_dart_aim dual.launch.py
-
-# 打开 foxglove_bridge，方便同时看两路画面
-ros2 launch yq_dart_aim dual.launch.py debug:=true
-
-# 交换序列号
-ros2 launch yq_dart_aim dual.launch.py tele_serial:=DA6038615 wide_serial:=DA6038614
 ```
 
-调参通道：长焦 `tcp:8766`，短焦 `tcp:8767`（PC 侧 `tools/tune.py` 分别连接）。
-
-## 切换到双相机服务（systemd）
-
-默认 `rm.service` 拉起的是单相机 `yq_dart_aim start.launch.py`。要切到双相机，用 drop-in
-覆盖环境变量，不要直接改 `/etc/systemd/system/rm.service`：
+两相机序列号对调：
 
 ```bash
-sudo systemctl edit rm.service
+ros2 launch yq_dart_aim unified.launch.py \
+  tele_serial:=DA6038615 wide_serial:=DA6038614
 ```
 
-在打开的编辑器里加入（`Environment=` 多行会累加；`LAUNCH_FILE` 含空格要整体加引号）：
+注意：序列号只决定物理相机绑定到哪个逻辑角色；如果镜头和机身整体对调，
+还要同步检查短焦 ROI/曝光（`camera_wide.yaml`）与短焦内参
+（`camera_info_wide.yaml`）。
 
-```ini
-[Service]
-Environment=LAUNCH_FILE="yq_dart_aim dual.launch.py"
-Environment=MONITORED_NODES="dart_aim_node dart_aim_wide hik_camera /wide/hik_camera_wide"
-Environment=MONITORED_EXES="dart_aim_node dart_aim_node hik_camera_node hik_camera_node"
-```
+## 话题兼容性
 
-`MONITORED_NODES` 与 `MONITORED_EXES` **按下标一一对应**：两个算法节点都用 `dart_aim_node`
-可执行文件，两个相机节点都用 `hik_camera_node` 可执行文件。节点名可写短名
-（`hik_camera_wide`）或 FQN（`/wide/hik_camera_wide`），看门狗用 `(^|/)name$` 匹配。
+- `unified.launch.py` 中短焦 aim 的绝对话题 remap 表与 `dual.launch.py` 完全一致，
+  因此 `/wide/dart_debug*`、`/wide/serial`、`/wide/dart_aim/heartbeat` 等旧订阅仍然有效。
+- 融合节点的 TX 镜像话题是 **`/fusion/tx`**（`Float32MultiArray`：
+  `[send_err, aim_info, enemy, dart_id]`）。`/serial` 继续留给长焦 `dart_aim_node`
+  的 MCU 状态镜像，不要用融合节点去抢。
+- 融合 RX 调试十六进制仍看 `/serial_debug`，节点状态看 `/fusion/status`。
 
-`debug:=true` 也可以塞进 `LAUNCH_FILE`：
+## 短焦待标定项
 
-```ini
-Environment=LAUNCH_FILE="yq_dart_aim dual.launch.py debug:=true"
-```
+- [ ] **短焦内参标定**：`camera_info_wide.yaml` 目前是长焦副本，需用广角镜头重新标定。
+- [ ] **短焦 HSV 阈值现场调**：通过 `tune_port=tcp:8767` 调整；广角视场下色块面积、
+      光照与长焦不同。
+- [ ] **双相机映射标定**：用 `tools/calibrate_dual.py`，步骤见
+      [`docs/双相机融合.md`](../../../../docs/双相机融合.md)。
 
-生效：
+## 服务切换
 
-```bash
-sudo systemctl daemon-reload
-sudo systemctl restart rm.service
-```
-
-回退单相机：
-
-```bash
-sudo systemctl revert rm.service   # 删除 drop-in，恢复默认单相机看门狗
-sudo systemctl daemon-reload
-sudo systemctl restart rm.service
-```
-
-看门狗默认值（未设置环境变量时）仍是
-`MONITORED_NODES="dart_aim_node hik_camera"`、`MONITORED_EXES="dart_aim_node hik_camera_node"`、
-`LAUNCH_FILE="yq_dart_aim start.launch.py"`，单相机行为不变。
-
-## 待办
-
-- [ ] **短焦内参标定**：`camera_info_wide.yaml` 目前是长焦副本，需用广角镜头重新标定，
-      并把 `image_width/height` 改到与实际 ROI 一致。
-- [ ] **短焦 HSV 阈值现场调**：`params.yaml` 里的 HSV 阈值是给长焦/通用场景的初值，
-      短焦广角视场下色块面积/光照不同，需通过 `tune_port=tcp:8767` 现场调。
-- [ ] **串口仲裁**：短焦 `use_serial=false`，其瞄准结果（若发布）在 `/wide/serial` 话题，
-      MCU 链路归长焦实例独占总线；两路结果的融合/仲裁属于后续工作，暂不在本 launch 内合并。
+默认 `rm.service` 仍拉起单相机。切到融合模式需要覆盖看门狗环境变量，
+完整命令和故障验收清单见 [`docs/双相机融合.md`](../../../../docs/双相机融合.md)。
