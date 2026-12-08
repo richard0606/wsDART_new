@@ -1381,6 +1381,10 @@ private:
       const float nms = static_cast<float>(newDouble("model_nms_threshold", getDouble("model_nms_threshold")));
       model_detector_.setDecodeParams(conf, nms);
       RCLCPP_INFO(this->get_logger(), "解码阈值更新: conf=%.2f nms=%.2f", conf, nms);
+    } else if (name == "debug_force_hint") {
+        debug_force_hint_.store(std::clamp(static_cast<int>(p.as_int()), -1, 2));
+        RCLCPP_INFO(get_logger(), "debug_force_hint = %d（-1=听MCU）",
+                    debug_force_hint_.load());
     } else if (name == "model_default_target") {
       model_default_target_ = clampTargetId(static_cast<int>(paramAsInt(p)));
       RCLCPP_INFO(this->get_logger(),
@@ -1495,8 +1499,12 @@ private:
       current_dart_id_ = mcu.dart_id;
     }
     const bool model_mode = use_model_.load() && model_detector_.isReady();
-    // 本帧"打哪个"：有 MCU 提示听下位机的；没有则模型模式用兜底目标，HSV 模式不瞄准
-    const int aim_hint = mcu.valid ? current_target_ : (model_mode ? model_default_target_ : 0);
+    // 本帧"打哪个"：调试强制提示优先（现场验证用）；否则有 MCU 提示听下位机的；
+    // 没有则模型模式用兜底目标，HSV 模式不瞄准
+    const int forced = debug_force_hint_.load();
+    const int aim_hint = forced >= 0 ? forced
+                                     : (mcu.valid ? current_target_
+                                                  : (model_mode ? model_default_target_ : 0));
 
     // ── 2) 裁剪中心区域（ROI 视图，零拷贝）──
     cv::Mat cropped = image_processor_.cropCenter(
@@ -1893,6 +1901,7 @@ private:
   std::atomic<bool> publish_compressed_mask_{true};
 
   int model_default_target_ = 0;
+  std::atomic<int> debug_force_hint_{-1};  // -1=听MCU；0/1/2=现场调试强制覆盖
   yq_dart_aim::InferBackend infer_backend_ = yq_dart_aim::InferBackend::kCpu;
   rclcpp::TimerBase::SharedPtr model_reload_timer_;
   std::string model_reload_reason_;

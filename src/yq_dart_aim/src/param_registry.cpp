@@ -129,6 +129,8 @@ const std::vector<ParamMeta> kParams = {
      "相机端直出 JPEG；留空则退回订阅 raw", DART, "/image_raw/jpeg", F},
     {"camera_node", ParamType::kString, 0, 0, "相机节点名", "system",
      "联动调参的相机节点 FQN；双相机短焦实例设 /wide/hik_camera_wide；改后需重启", DART, "/hik_camera", F},
+    {"debug_force_hint", ParamType::kInt, -1, 2, "调试强制目标提示", "system",
+     "-1=听 MCU；0/1/2=强制覆盖 enemy 提示（现场无 MCU 配合时验证链路用，生产设 -1）", DART, "-1", T},
     {"detection_topic", ParamType::kString, 0, 0, "检测结果话题", "system",
      "DartDetection 发布话题（绝对名）；双相机由 launch 设为 /tele/detection 或 /wide/detection", DART, "/detection", F},
     {"mcu_state_topic", ParamType::kString, 0, 0, "MCU 状态话题", "system",
