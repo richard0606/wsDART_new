@@ -46,8 +46,8 @@ const std::vector<ParamMeta> kParams = {
     // ── 目标筛选 ────────────────────────────────────────────────
     {"min_area", ParamType::kDouble, 0, 50, "最小面积阈值", "target",
      "小于此面积的轮廓当噪点丢弃（HSV 模式）", DART, "4.0", T},
-    {"max_area", ParamType::kDouble, 1, 1000, "最大面积阈值", "target",
-     "排除大面积背景干扰", DART, "130.0", T},
+    {"max_area", ParamType::kDouble, 1, 100000, "最大面积阈值", "target",
+     "排除大面积背景干扰；长焦光点面积≈短焦×k²，上限需覆盖", DART, "130.0", T},
 
     // ── 瞄准与偏移 ──────────────────────────────────────────────
     {"p_err", ParamType::kDouble, 0.1, 50, "误差缩放系数", "coordinate",
