@@ -111,6 +111,8 @@ def generate_launch_description():
         'image_topic_compressed': '/tele/image_raw/jpeg',
         # 联动调参指向新 FQN（相机参数 GET/SET 与 SAVE 写回的目标）
         'camera_node': '/tele/hik_camera',
+        # 本赛季绿色目标/基地小装甲不在模型类别：模型空帧时退到绿色 HSV，保长焦链路
+        'hsv_fallback': True,
     }
     wide_aim_override = {
         'use_serial': ParameterValue(False, value_type=bool),

@@ -1381,6 +1381,9 @@ private:
       const float nms = static_cast<float>(newDouble("model_nms_threshold", getDouble("model_nms_threshold")));
       model_detector_.setDecodeParams(conf, nms);
       RCLCPP_INFO(this->get_logger(), "解码阈值更新: conf=%.2f nms=%.2f", conf, nms);
+    } else if (name == "hsv_fallback") {
+        hsv_fallback_.store(p.as_bool());
+        RCLCPP_INFO(get_logger(), "hsv_fallback = %s", p.as_bool() ? "true" : "false");
     } else if (name == "debug_force_hint") {
         debug_force_hint_.store(std::clamp(static_cast<int>(p.as_int()), -1, 2));
         RCLCPP_INFO(get_logger(), "debug_force_hint = %d（-1=听MCU）",
@@ -1557,6 +1560,7 @@ private:
     cv::Point2f target(-1, -1);
     // 对外发布用原始质心：模型模式取 SG 滤波前的 t.center，HSV 取 selectTarget 的结果。
     cv::Point2f raw_center(-1, -1);
+    bool used_hsv_fallback = false;
     int selected_class_id = -1;
     float selected_confidence = 0.0f;
     if (model_mode) {
@@ -1582,6 +1586,21 @@ private:
       if (target.x < 0) {
         sg_filter_x_.reset();  // 目标丢失/被要求不瞄准，重置滤波器
         last_result_seq_ = 0;
+        // 模型空帧兜底：本赛季绿色目标/基地小装甲不在模型类别里，
+        // 模型没选到目标时退到绿色 HSV（与短焦同阈值），保长焦链路不断。
+        if (hsv_fallback_.load()) {
+          mask = image_processor_.processCropped(cropped, image_params_);
+          cv::Mat gray;
+          cv::cvtColor(cropped, gray, cv::COLOR_BGR2GRAY);
+          const auto hsv_targets = target_detector_.detect(mask, gray, detect_params_);
+          target = target_detector_.selectTarget(hsv_targets, aim_hint);
+          if (target.x >= 0) {
+            raw_center = target;
+            selected_class_id = -1;
+            selected_confidence = 0.0f;
+            used_hsv_fallback = true;
+          }
+        }
       }
     } else {
       target = target_detector_.selectTarget(targets, aim_hint);
@@ -1657,7 +1676,7 @@ private:
       detection_msg.err_y = detection_msg.valid ? static_cast<float>(aim_result.err_y) : 0.0f;
       detection_msg.send_err = detection_msg.valid ? send_err : 0.0f;
       detection_msg.aimed = aimed;
-      detection_msg.mode = model_mode ? "model" : "hsv";
+      detection_msg.mode = model_mode ? (used_hsv_fallback ? "hsv" : "model") : "hsv";
       detection_pub_->publish(detection_msg);
     }
 
@@ -1902,6 +1921,7 @@ private:
 
   int model_default_target_ = 0;
   std::atomic<int> debug_force_hint_{-1};  // -1=听MCU；0/1/2=现场调试强制覆盖
+  std::atomic<bool> hsv_fallback_{false};  // 模型空帧时退到绿色 HSV
   yq_dart_aim::InferBackend infer_backend_ = yq_dart_aim::InferBackend::kCpu;
   rclcpp::TimerBase::SharedPtr model_reload_timer_;
   std::string model_reload_reason_;
