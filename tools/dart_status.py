@@ -95,6 +95,11 @@ def build_suggestions(facts: Mapping[str, Any]) -> List[str]:
             suggestions.append(text)
 
     mode = str(facts.get("mode") or "").upper()
+
+    if int(facts.get("force_hint_max", -1)) >= 0:
+        add("⚠ debug_force_hint 覆盖生效中（现场验证用）：MCU 闭环生产前必须设回 -1"
+            "（ros2 param set /dart_aim_node debug_force_hint -1，短焦同理），"
+            "否则视觉不听下位机目标指令。")
     aim = _as_float(facts.get("aim_information"))
     locked = aim is not None and aim >= 0.5
     status_received = bool(facts.get("status_received"))
@@ -188,6 +193,10 @@ def flatten_facts(result: Mapping[str, Any]) -> Dict[str, Any]:
 
     return {
         "rm_service_state": rm.get("state"),
+        "force_hint_max": max(
+            [v for v in (result.get("force_hints") or {}).values() if isinstance(v, int)],
+            default=-1,
+        ),
         "lidar_service_state": lidar.get("state"),
         "status_received": bool(fusion.get("received")),
         "cameras_present": cameras.get("present"),
@@ -257,6 +266,28 @@ def probe_service(name: str, timeout: float) -> Dict[str, Any]:
         return {"state": "unknown", "ok": False, "error": "找不到 systemctl"}
     except Exception as exc:  # 权限/别的系统问题也不让体检崩
         return {"state": "unknown", "ok": False, "error": str(exc)}
+
+
+def probe_force_hints(timeout: float) -> Dict[str, Any]:
+    """读两路 aim 的 debug_force_hint；>=0 表示现场调试覆盖生效（生产应为 -1）。"""
+    out: Dict[str, Any] = {}
+    for node in ("/dart_aim_node", "/dart_aim_wide"):
+        val = None
+        try:
+            proc = subprocess.run(
+                ["ros2", "param", "get", node, "debug_force_hint"],
+                capture_output=True, text=True, timeout=timeout,
+            )
+            for line in proc.stdout.splitlines():
+                if "value is:" in line:
+                    try:
+                        val = int(line.split("value is:")[-1].strip())
+                    except ValueError:
+                        val = None
+        except (subprocess.TimeoutExpired, OSError):
+            val = None
+        out[node] = val
+    return out
 
 
 def probe_devices() -> Dict[str, Any]:
@@ -377,6 +408,7 @@ def _collect_live(timeout: float) -> Dict[str, Any]:
             "rm.service": probe_service("rm.service", min(timeout, 2.0)),
             "dart_lidar.service": probe_service("dart_lidar.service", min(timeout, 2.0)),
         },
+        "force_hints": probe_force_hints(min(timeout, 2.0)),
         "cameras": {
             "present": fusion.get("cameras_present"),
             "tele_fresh": fusion.get("tele_fresh"),
