@@ -53,6 +53,7 @@ dart_aim_node:
     gain: 8.0
 
     # ─────────── 模型识别 ───────────
+    # true = 模型识别；X5 板端由 profiles/board.yaml 覆盖为 false（纯 HSV 色块，不加载模型）
     use_model: true
     conf_threshold: 0.25
     model_nms_threshold: 0.7

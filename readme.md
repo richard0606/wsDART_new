@@ -78,6 +78,18 @@ colcon test --packages-select yq_dart_aim   # 不需要硬件的单测（串口�
 colcon test-result --all
 ```
 
+**X5 板端纯 HSV 色块构建（不用模型识别）**：`config/profiles/board.yaml` 把
+`use_model` 覆盖为 `false`（x86 仍保留 `params.yaml` 的模型默认）。板端只跑传统 HSV
+色块时用：
+
+```bash
+bash tools/build_x5_hsv.sh   # 四个模型后端全关：不链接 libdnn/onnxruntime/openvino/opencv_dnn
+```
+
+等价于 `colcon build --packages-select yq_dart_aim --cmake-args -DDART_ENABLE_BPU=OFF
+-DDART_ENABLE_ORT=OFF -DDART_ENABLE_OPENVINO=OFF -DDART_ENABLE_DNN=OFF`。
+改回模型识别时用普通 `colcon build` 重编，并把 `board.yaml` 的 `use_model` 去掉/设 true。
+
 ## 图像处理放在哪：相机侧 vs 主机侧
 
 先说结论：**这台相机（MV-CU013-A0UC）的 ISP 做不了去马赛克/上色**，但裁剪可以下放，
@@ -126,6 +138,10 @@ bash src/ros2_hik_camera/tools/probe_bayer_map.sh
 ```
 
 ### 模型推理后端（运行期切换）
+
+> X5 板端单相机（12mm）当前**不走模型**：`config/profiles/board.yaml` 已把 `use_model`
+> 设为 `false`，走传统 HSV 色块方案；纯 HSV 构建见上面「编译」一节，运行时不需要
+> BPU/ONNX Runtime 等推理库，也不加载 `.bin`/`.onnx`。
 
 模型识别有两条路径，由 `params.yaml` 的 `infer_backend` 在**运行期**切换，不用重新编译：
 

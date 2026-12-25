@@ -64,7 +64,7 @@ ament_target_dependencies(yq_dart_aim_core
   OpenCV
   ament_index_cpp
 )
-target_link_libraries(yq_dart_aim_core ${OpenCV_LIBS} opencv_dnn)
+target_link_libraries(yq_dart_aim_core ${OpenCV_LIBS})
 
 add_executable(dart_aim_node
   src/dart_aim_node.cpp
@@ -171,6 +171,7 @@ if(NOT DART_ENABLE_DNN STREQUAL "OFF")
 endif()
 if(_dnn_ok)
   target_sources(yq_dart_aim_core PRIVATE src/model_backend_dnn.cpp)
+  target_link_libraries(yq_dart_aim_core opencv_dnn)
   target_compile_definitions(yq_dart_aim_core PUBLIC DART_HAVE_DNN)
   message(STATUS "yq_dart_aim: DNN(OpenCV) 后端 = 启用")
 endif()
@@ -197,7 +198,10 @@ if(_ov_ok)
 endif()
 
 if(NOT _bpu_ok AND NOT _ort_ok AND NOT _dnn_ok AND NOT _ov_ok)
-  message(FATAL_ERROR "没有任何推理后端可用，dart_aim_node 无法编译")
+  # 四个后端都被显式关闭 = 纯 HSV 色块构建（X5 单相机用，见 tools/build_x5_hsv.sh）。
+  # model_backend.cpp 每个分支都有 DART_HAVE_* 保护，零后端也能编译；
+  # use_model=false 时完全不碰模型，误设 use_model=true 会明确报错并退回 HSV。
+  message(STATUS "yq_dart_aim: 未编译任何模型推理后端（纯 HSV 色块构建）")
 endif()
 
 # 编译期指定的默认后端（params.yaml 没写 infer_backend 时生效）；core 里的 chooseDefaultBackend 要用
