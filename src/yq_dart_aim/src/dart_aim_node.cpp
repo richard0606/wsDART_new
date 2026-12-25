@@ -988,6 +988,10 @@ private:
     debug_max_fps_ = std::max(1, static_cast<int>(getInt("debug_max_fps")));
     last_debug_time_ = 0.0;
     model_default_target_ = clampTargetId(static_cast<int>(getInt("model_default_target")));
+    // 带原子量缓存的参数启动时也必须从参数值初始化：只在 onParamChange 里更新的话，
+    // yaml / launch 传入的初值（如 unified.launch 的 hsv_fallback=True）不会生效。
+    hsv_fallback_.store(getBool("hsv_fallback"));
+    debug_force_hint_.store(std::clamp(static_cast<int>(getInt("debug_force_hint")), -1, 2));
   }
 
   static int clampTargetId(int v) {

@@ -62,6 +62,8 @@ dart_aim_node:
     model_default_target: 2
     # 模型结果有效期(ms)，0=自动（BPU 250ms，其它后端不限制）
     model_result_max_age_ms: 0
+    # 模型空帧时退到绿色 HSV 兜底（本赛季绿色目标/基地小装甲不在模型类别；单相机/双相机都开）
+    hsv_fallback: true
     # CPU(ORT) 后端线程数：板端 1，x86 建议 4（profiles/x86.yaml 会覆盖）
     ort_threads: 1
     # auto = 按平台自动选：编译期默认可用就用它，否则 BPU -> OpenVINO -> ORT -> DNN 回退
