@@ -573,9 +573,13 @@ public:
   // ---- STATUS：给调参界面看的运行状态 ----
   std::map<std::string, std::string> tunerStatus() {
     std::map<std::string, std::string> m;
+    const bool model_active = use_model_.load() && model_detector_.isReady();
     m["mode"] = currentModeName();
-    m["backend"] = yq_dart_aim::backendName(infer_backend_);
-    m["target_class"] = className(currentWantClass());
+    // HSV 模式（含 X5 纯 HSV 构建）没有加载模型：backend/target_class 显示“未使用”，
+    // 避免把 infer_backend_ 的初值/模型默认目标误报成正在用的后端和类别
+    m["backend"] = model_active ? std::string(yq_dart_aim::backendName(infer_backend_))
+                                : std::string("未使用(HSV)");
+    m["target_class"] = model_active ? className(currentWantClass()) : std::string("-");
     m["serial_connected"] = getMcuStatus().valid ? "yes" : "no";
     m["serial_port_open"] = serial_manager_.isEnabled() && serial_manager_.isConnected() ? "yes" : "no";
     m["infer_fails"] = std::to_string(model_detector_.inferFailStreak());
@@ -1846,7 +1850,9 @@ private:
         header = debug_header_;
         new_debug_frame_.store(false);
       }
-      if (!img.empty()) {
+      // 只订阅 mask（没有图像订阅者）时 img 为空但 mask 非空，也必须进发布函数：
+      // 以前只看 img 导致「只订阅 /dart_debug/mask_compressed」永远收不到掩膜。
+      if (!img.empty() || !mask.empty()) {
         publishDebugImages(img, mask, header);
       }
     }
